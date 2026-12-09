@@ -352,19 +352,9 @@ unsafe extern "system" fn damage_proc(
 ) -> LRESULT {
     unsafe {
         if msg == WM_PAINT {
-            let mut class = [0u16; 64];
-            let n = GetClassNameW(hwnd, &mut class) as usize;
-            let class_name = String::from_utf16_lossy(&class[..n.min(class.len())]);
             let damage = &*(data as *const std::cell::Cell<PaintDamage>);
             let mut rect = RECT::default();
-            let got_rect = GetClientRect(hwnd, &mut rect).is_ok();
-            if class_name == "BroTypist.GDI.Inline" {
-                eprintln!(
-                    "[windows-smoke] damage_proc WM_PAINT hwnd={:?} got_rect={got_rect} rect=({},{},{},{})",
-                    hwnd.0, rect.left, rect.top, rect.right, rect.bottom
-                );
-            }
-            if got_rect && rect.right >= 4 {
+            if GetClientRect(hwnd, &mut rect).is_ok() && rect.right >= 4 {
                 let _ = ValidateRect(Some(hwnd), None);
                 match damage.get() {
                     PaintDamage::Full => {

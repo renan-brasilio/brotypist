@@ -134,10 +134,6 @@ pub struct Overlay {
     dpi: u32,
     pub visible: String,
 }
-#[cfg(feature = "native-smoke")]
-static SMOKE_WM_PAINT_HITS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
 /// `WS_EX_TRANSPARENT` instructs Win32 (`win32k`) to defer `WM_PAINT` and
 /// `UpdateWindow` for the transparent window while any lower non-transparent
 /// sibling on the same thread has a pending update region. Flushing visible
@@ -167,16 +163,10 @@ unsafe fn flush_non_transparent_siblings(overlay: HWND) {
 
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     // No panic may cross the system ABI into the window manager.
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         dispatch(hwnd, msg, wp, lp)
-    })) {
-        Ok(result) => result,
-        Err(_) => {
-            #[cfg(feature = "native-smoke")]
-            eprintln!("[windows-overlay] WndProc panic caught on msg={msg}");
-            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
-        }
-    }
+    }))
+    .unwrap_or_else(|_| unsafe { DefWindowProcW(hwnd, msg, wp, lp) })
 }
 unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_NCHITTEST {
@@ -186,16 +176,6 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         return LRESULT(MA_NOACTIVATE as isize);
     }
     if msg == WM_PAINT {
-        #[cfg(feature = "native-smoke")]
-        {
-            let n = SMOKE_WM_PAINT_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            eprintln!(
-                "[windows-overlay] WM_PAINT #{n} hwnd={:?} visible={} data={:#x}",
-                hwnd.0,
-                unsafe { IsWindowVisible(hwnd).as_bool() },
-                unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as usize
-            );
-        }
         unsafe {
             let data = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Paint;
             let mut ps = PAINTSTRUCT::default();
@@ -220,17 +200,7 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 let old = SelectObject(dc, p.font.into());
                 SetBkMode(dc, TRANSPARENT);
                 SetTextColor(dc, p.color);
-                let ok = TextOutW(dc, 0, p.y, &p.text).as_bool();
-                p.painted.set(ok);
-                #[cfg(feature = "native-smoke")]
-                if !ok {
-                    eprintln!(
-                        "[windows-overlay] WM_PAINT TextOutW failed dc={:?} len={} err={:?}",
-                        dc.0,
-                        p.text.len(),
-                        GetLastError()
-                    );
-                }
+                p.painted.set(TextOutW(dc, 0, p.y, &p.text).as_bool());
                 // WM_PAINT may be queued across replacement or hiding. Its
                 // identity lives beside the text being drawn, never in a
                 // presentation receipt or a later lookup of the current view.
@@ -316,13 +286,6 @@ impl Overlay {
                 reporter: None,
             }));
             SetWindowLongPtrW(window, GWLP_USERDATA, paint as isize);
-            #[cfg(feature = "native-smoke")]
-            eprintln!(
-                "[windows-overlay] new hwnd={:?} paint={:#x} proc={:#x}",
-                window.0,
-                paint as usize,
-                procedure as *const () as usize
-            );
             Ok(Self {
                 window,
                 paint,
@@ -383,11 +346,7 @@ impl Overlay {
                 self.visible = text.clone();
                 Ok(p.ack(text))
             }
-            Err(err) => {
-                #[cfg(feature = "native-smoke")]
-                eprintln!("[windows-overlay] present refused: {err:#}");
-                #[cfg(not(feature = "native-smoke"))]
-                let _ = err;
+            Err(_) => {
                 unsafe {
                     (*self.paint).diagnostic.set(None);
                 }
@@ -480,8 +439,6 @@ impl Overlay {
             (*self.paint).foreground = self.foreground;
             (*self.paint).painted.set(false);
             (*self.paint).diagnostic.set(diagnostic);
-            #[cfg(feature = "native-smoke")]
-            let hits_before = SMOKE_WM_PAINT_HITS.load(std::sync::atomic::Ordering::Relaxed);
             SetWindowPos(
                 self.window,
                 Some(HWND_TOPMOST),
@@ -491,73 +448,14 @@ impl Overlay {
                 tm.tmHeight,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             )?;
-            #[cfg(feature = "native-smoke")]
-            let hits_after_pos = SMOKE_WM_PAINT_HITS.load(std::sync::atomic::Ordering::Relaxed);
-            let mut any_before = MSG::default();
-            let has_any_before =
-                PeekMessageW(&mut any_before, None, WM_PAINT, WM_PAINT, PM_NOREMOVE).as_bool();
             flush_non_transparent_siblings(self.window);
-            let mut any_after = MSG::default();
-            let has_any_after =
-                PeekMessageW(&mut any_after, None, WM_PAINT, WM_PAINT, PM_NOREMOVE).as_bool();
-            #[cfg(feature = "native-smoke")]
-            if has_any_before || has_any_after {
-                eprintln!(
-                    "[windows-overlay] sibling flush any_before={has_any_before}:{:?} any_after={has_any_after}:{:?}",
-                    any_before.hwnd.0, any_after.hwnd.0
-                );
-            }
-            let inval_ok = InvalidateRect(Some(self.window), None, true).as_bool();
-            let mut peek_before = MSG::default();
-            let has_paint_before = PeekMessageW(
-                &mut peek_before,
-                Some(self.window),
-                WM_PAINT,
-                WM_PAINT,
-                PM_NOREMOVE,
-            )
-            .as_bool();
-            let update_ok = UpdateWindow(self.window).as_bool();
-            let mut peek_after = MSG::default();
-            let has_paint_after = PeekMessageW(
-                &mut peek_after,
-                Some(self.window),
-                WM_PAINT,
-                WM_PAINT,
-                PM_NOREMOVE,
-            )
-            .as_bool();
-            #[cfg(feature = "native-smoke")]
-            let hits_after_update = SMOKE_WM_PAINT_HITS.load(std::sync::atomic::Ordering::Relaxed);
-            let painted = (*self.paint).painted.get();
-            let visible = IsWindowVisible(self.window).as_bool();
-            let current_fg = GetForegroundWindow();
-            let userdata = GetWindowLongPtrW(self.window, GWLP_USERDATA);
-            let mut client = RECT::default();
-            let _ = GetClientRect(self.window, &mut client);
-            let mut wr = RECT::default();
-            let _ = GetWindowRect(self.window, &mut wr);
-            let wp = GetWindowLongPtrW(self.window, GWLP_WNDPROC) as usize;
-            let style = GetWindowLongPtrW(self.window, GWL_STYLE) as u32;
-            let exstyle = GetWindowLongPtrW(self.window, GWL_EXSTYLE) as u32;
-            #[cfg(not(feature = "native-smoke"))]
-            let (hits_before, hits_after_pos, hits_after_update) = (0usize, 0usize, 0usize);
+            let _ = InvalidateRect(Some(self.window), None, true);
+            let _ = UpdateWindow(self.window);
             ensure!(
-                painted && visible && current_fg == self.foreground,
-                "Presentation refused (hwnd={:?}, painted={painted}, visible={visible}, fg_match={}, fg={:?}, expected={:?}, any={has_any_before}:{:?}/{has_any_after}:{:?}, inval={inval_ok}, peek={has_paint_before}/{has_paint_after}, update={update_ok}, hits={hits_before}/{hits_after_pos}/{hits_after_update}, userdata_match={}, client={}x{}, wr=({},{},{},{}), wp={wp:#x}, style={style:#x}, exstyle={exstyle:#x})",
-                self.window.0,
-                current_fg == self.foreground,
-                current_fg.0,
-                self.foreground.0,
-                any_before.hwnd.0,
-                any_after.hwnd.0,
-                userdata == self.paint as isize,
-                client.right - client.left,
-                client.bottom - client.top,
-                wr.left,
-                wr.top,
-                wr.right,
-                wr.bottom
+                (*self.paint).painted.get()
+                    && IsWindowVisible(self.window).as_bool()
+                    && GetForegroundWindow() == self.foreground,
+                "Presentation refused"
             );
             Ok(text)
         }
