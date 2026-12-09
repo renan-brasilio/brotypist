@@ -12,9 +12,10 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
+        System::Threading::GetCurrentThreadId,
         UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
     },
-    core::{PCWSTR, w},
+    core::{BOOL, PCWSTR, w},
 };
 
 #[derive(Clone, Deserialize)]
@@ -136,6 +137,33 @@ pub struct Overlay {
 #[cfg(feature = "native-smoke")]
 static SMOKE_WM_PAINT_HITS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+
+/// `WS_EX_TRANSPARENT` instructs Win32 (`win32k`) to defer `WM_PAINT` and
+/// `UpdateWindow` for the transparent window while any lower non-transparent
+/// sibling on the same thread has a pending update region. Flushing visible
+/// non-transparent same-thread siblings first allows `UpdateWindow` on the
+/// click-through overlay to paint synchronously without dropping
+/// `WS_EX_TRANSPARENT`.
+unsafe fn flush_non_transparent_siblings(overlay: HWND) {
+    unsafe extern "system" fn flush_sibling(hwnd: HWND, skip: LPARAM) -> BOOL {
+        unsafe {
+            if hwnd.0 as isize != skip.0
+                && IsWindowVisible(hwnd).as_bool()
+                && (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0) == 0
+            {
+                let _ = UpdateWindow(hwnd);
+            }
+        }
+        BOOL(1)
+    }
+    unsafe {
+        let _ = EnumThreadWindows(
+            GetCurrentThreadId(),
+            Some(flush_sibling),
+            LPARAM(overlay.0 as isize),
+        );
+    }
+}
 
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     // No panic may cross the system ABI into the window manager.
@@ -465,6 +493,20 @@ impl Overlay {
             )?;
             #[cfg(feature = "native-smoke")]
             let hits_after_pos = SMOKE_WM_PAINT_HITS.load(std::sync::atomic::Ordering::Relaxed);
+            let mut any_before = MSG::default();
+            let has_any_before =
+                PeekMessageW(&mut any_before, None, WM_PAINT, WM_PAINT, PM_NOREMOVE).as_bool();
+            flush_non_transparent_siblings(self.window);
+            let mut any_after = MSG::default();
+            let has_any_after =
+                PeekMessageW(&mut any_after, None, WM_PAINT, WM_PAINT, PM_NOREMOVE).as_bool();
+            #[cfg(feature = "native-smoke")]
+            if has_any_before || has_any_after {
+                eprintln!(
+                    "[windows-overlay] sibling flush any_before={has_any_before}:{:?} any_after={has_any_after}:{:?}",
+                    any_before.hwnd.0, any_after.hwnd.0
+                );
+            }
             let inval_ok = InvalidateRect(Some(self.window), None, true).as_bool();
             let mut peek_before = MSG::default();
             let has_paint_before = PeekMessageW(
@@ -502,11 +544,13 @@ impl Overlay {
             let (hits_before, hits_after_pos, hits_after_update) = (0usize, 0usize, 0usize);
             ensure!(
                 painted && visible && current_fg == self.foreground,
-                "Presentation refused (hwnd={:?}, painted={painted}, visible={visible}, fg_match={}, fg={:?}, expected={:?}, inval={inval_ok}, peek={has_paint_before}/{has_paint_after}, update={update_ok}, hits={hits_before}/{hits_after_pos}/{hits_after_update}, userdata_match={}, client={}x{}, wr=({},{},{},{}), wp={wp:#x}, style={style:#x}, exstyle={exstyle:#x})",
+                "Presentation refused (hwnd={:?}, painted={painted}, visible={visible}, fg_match={}, fg={:?}, expected={:?}, any={has_any_before}:{:?}/{has_any_after}:{:?}, inval={inval_ok}, peek={has_paint_before}/{has_paint_after}, update={update_ok}, hits={hits_before}/{hits_after_pos}/{hits_after_update}, userdata_match={}, client={}x{}, wr=({},{},{},{}), wp={wp:#x}, style={style:#x}, exstyle={exstyle:#x})",
                 self.window.0,
                 current_fg == self.foreground,
                 current_fg.0,
                 self.foreground.0,
+                any_before.hwnd.0,
+                any_after.hwnd.0,
                 userdata == self.paint as isize,
                 client.right - client.left,
                 client.bottom - client.top,
