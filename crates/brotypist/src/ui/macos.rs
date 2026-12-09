@@ -1076,6 +1076,7 @@ struct Shell {
     shutdown_error: String,
     acknowledged: bool,
     images: BTreeMap<String, Obj>,
+    shown_icon: String,
     pending_settings: Vec<PendingSettings>,
     wakeup: AppKitWake,
 }
@@ -1208,6 +1209,7 @@ impl Shell {
             shutdown_error: String::new(),
             acknowledged: false,
             images: BTreeMap::new(),
+            shown_icon: String::new(),
             pending_settings: Vec::new(),
             wakeup,
         };
@@ -1806,6 +1808,11 @@ impl Shell {
         } else {
             "active"
         };
+        let shown = format!("{state}|{attention}|{}", self.shutdown_error.is_empty());
+        if self.shown_icon == shown {
+            return Ok(());
+        }
+        self.shown_icon = shown;
         if !self.images.contains_key(state) {
             self.images.insert(state.into(), status_image(state));
         }
@@ -1826,7 +1833,6 @@ impl Shell {
             };
             let label = NSString::from_str(&format!("BroTypist, {description}"));
             let _: () = msg_send![button,setAccessibilityLabel:&*label];
-            let _: () = msg_send![button,setToolTip:&*label];
             let visible: bool = msg_send![&**item, isVisible];
             if !visible {
                 let _: () = msg_send![&**item,setVisible:true];

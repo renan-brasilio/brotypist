@@ -5,6 +5,10 @@ was redacted with maintainer approval; unchanged native downloads retain their
 original signed provenance, not the source identity of rewritten tags. Legacy
 Python-era downloads were withdrawn; their release pages remain historical records.
 
+## 0.6.4 — Menu bar tooltip fix
+
+- On macOS, stop the "BroTypist, Active" menu bar tooltip from reappearing next to the pointer anywhere on screen. The status icon no longer carries a tooltip (VoiceOver keeps its label) and is only redrawn when its state changes, instead of on every 100 ms refresh.
+
 ## 0.6.3 — Consecutive Tab acceptance
 
 - On macOS, accept visible predicted words one at a time with Tab even when fresh caret geometry arrives late. Each acceptance still requires a current rendered suggestion and confirmation from the host field.
