@@ -141,10 +141,6 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     .unwrap_or_else(|_| unsafe { DefWindowProcW(hwnd, msg, wp, lp) })
 }
 unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg == WM_ERASEBKGND {
-        // WM_PAINT fills the whole client rect; erase would flicker first.
-        return LRESULT(1);
-    }
     if msg == WM_NCHITTEST {
         return LRESULT(HTTRANSPARENT as isize);
     }
@@ -430,11 +426,15 @@ impl Overlay {
             )?;
             let _ = InvalidateRect(Some(self.window), None, true);
             let _ = UpdateWindow(self.window);
+            let painted = (*self.paint).painted.get();
+            let visible = IsWindowVisible(self.window).as_bool();
+            let current_fg = GetForegroundWindow();
             ensure!(
-                (*self.paint).painted.get()
-                    && IsWindowVisible(self.window).as_bool()
-                    && GetForegroundWindow() == self.foreground,
-                "Presentation refused"
+                painted && visible && current_fg == self.foreground,
+                "Presentation refused (painted={painted}, visible={visible}, fg_match={}, fg={:?}, expected={:?})",
+                current_fg == self.foreground,
+                current_fg.0,
+                self.foreground.0
             );
             Ok(text)
         }
