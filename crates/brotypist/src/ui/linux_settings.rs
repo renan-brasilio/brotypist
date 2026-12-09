@@ -579,6 +579,13 @@ impl SettingsWindow {
             "Regional spelling (auto or language tag)",
         );
         language.pack_start(&label("Regional spelling guides generated text. Native Linux dictionaries and correction replacement are unavailable; no fallback to English or delete-then-insert rewrite."), false, false, 0);
+        let review = section(p, "Writing review");
+        s.check(
+            &review,
+            "writing_review",
+            "Grammar & wording suggestions",
+            "After a typing pause, underline grammar errors in red and wording suggestions in green where exact range replacement is supported. Click an underline to review or apply. CLI checking (brotypist grammar check/fix) is always available.",
+        );
         let instructions = section(p, "Custom instructions");
         s.multiline(&instructions, "custom_instructions", false);
         instructions.pack_start(&label("Instructions accumulate: language and regional-spelling defaults first, then nonempty global, application and exact-host instructions. Empty instructions add nothing; they do not erase inherited text. Linux cannot verify website hosts, so website instructions are not applied here."), false, false, 0);
@@ -2020,7 +2027,6 @@ impl SettingsWindow {
                             "record_history",
                             "shortcuts",
                             "app_rules",
-                            "writing_review",
                         ]
                         .contains(&f.as_str())
                 })

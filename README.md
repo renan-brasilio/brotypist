@@ -47,9 +47,9 @@ source-bound observations from final release proof and remaining platform gates.
   and native controls rather than another writing window.
 
 <p align="center">
-  <img src="evidence/rust-migration/macos-0.5.3-menu.png" alt="BroTypist 0.5.3 native macOS General Settings with aligned sidebar icons and grouped controls" width="760">
+  <img src="docs/brand/macos-settings-preview.png" alt="BroTypist 0.5.3 native macOS General Settings with aligned sidebar icons and grouped controls" width="760">
 </p>
-<p align="center"><sub>Historical 0.5.3 native macOS Settings capture, rasterized from its original tagged source with synthetic preferences and no runtime services—not a mockup, personal conversation or current-worktree acceptance. <a href="evidence/rust-migration/macos-0.5.3-release-verification.json">0.5.3 capture and release verification record</a>.</sub></p>
+<p align="center"><sub>Historical 0.5.3 native macOS Settings capture, rasterized from its original tagged source with synthetic preferences and no runtime services—not a mockup, personal conversation or current-worktree acceptance. Historical verification artifacts are archived in git history.</sub></p>
 
 ## Platform support
 
@@ -63,8 +63,7 @@ source-bound observations from final release proof and remaining platform gates.
 **Not every text field is supported.** BroTypist needs reliable focus, text,
 caret geometry and insertion information. Password fields, active text
 composition and unsafe or unobservable targets are excluded. It stays silent
-rather than placing a completion in the wrong place. See
-[compatibility evidence](evidence/VERIFICATION.md) and the
+rather than placing a completion in the wrong place. See the
 [native acceptance register](docs/rust-migration/parity.md).
 
 On macOS, Electron/Chromium controls with unreliable replacement setters support
@@ -204,18 +203,28 @@ run them. Windows automatic updates remain held; install alpha updates manually.
 - **Updates:** **Check for Updates…** verifies publisher-signed metadata.
   Downloading and installing remain your choice.
 
-### Grammar and wording on macOS (Unreleased)
+### Grammar and wording suggestions (Unreleased)
 
-In **Settings → General → Writing & Language**, enable **Grammar & wording
-suggestions**. After a pause, BroTypist checks the current line in supported
-editable fields with your local GGUF model. Red underlines mark potential
-grammar errors. Green underlines mark optional wording improvements. Click an
-underline to open the suggestion beside it, then choose **Apply** or **Dismiss**.
-Turn the setting off to stop checking and clear the underlines.
+Enable **Grammar & wording suggestions** in **Settings → General → Writing & Language**
+(macOS) or **Settings → Languages** (Windows and Linux). After a typing pause,
+BroTypist checks the current line in supported editable fields with your local
+GGUF model (no clipboard, screen, or history context is sent). Red underlines
+mark potential grammar errors; green underlines mark optional wording
+improvements. Click an underline to open a non-activating review popup beside
+it, then choose **Apply** or **Dismiss**. Turn the setting off to stop checking
+and clear the underlines.
 
-The feature starts off and uses only the current line, up to 500 Unicode
-characters. The field needs reliable text-range geometry and replacement
-support. Writing quality varies by model and language.
+- **Scope & limits:** starts off by default and sends only the active line, up
+  to 500 Unicode scalar characters. Writing quality varies by model and language.
+- **macOS:** supported in eligible Accessibility fields with verified range
+  geometry and replacement (plus controlled native WhatsApp draft support).
+- **Windows:** supported in eligible fields with verified range bounds and
+  atomic replacement (`EM_POSFROMCHAR`/`EM_REPLACESEL` and UIA); non-activating
+  Win32 underline strips and review popup.
+- **Linux:** settings toggle and X11 non-activating GTK3 review overlay are
+  wired for targets that expose exact range bounds and atomic replacement;
+  baseline AT-SPI fields without atomic replacement stay silent and can use the
+  CLI below. Wayland never creates floating review popups.
 
 ### Grammar checking from the CLI (Unreleased)
 

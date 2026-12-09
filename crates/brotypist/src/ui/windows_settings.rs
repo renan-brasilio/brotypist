@@ -188,6 +188,12 @@ fields![
     (2, "synonyms_delay_ms", "Synonym delay milliseconds", Number),
     (
         3,
+        "writing_review",
+        "Grammar & wording suggestions (underline active line; click to review or apply)",
+        Check
+    ),
+    (
+        3,
         "writing_language",
         "Writing language (auto follows your draft; e.g. en-GB, pt-BR)",
         Text
@@ -547,7 +553,7 @@ mod tests {
         for key in value.as_object().unwrap().keys() {
             assert!(
                 FIELDS.iter().any(|f| f.key == key)
-                    || ["shortcuts", "app_rules", "writing_review"].contains(&key.as_str()),
+                    || ["shortcuts", "app_rules"].contains(&key.as_str()),
                 "{key}"
             );
         }

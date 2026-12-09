@@ -11,6 +11,8 @@ mod overlay;
 mod owned_preview;
 #[path = "windows_settings.rs"]
 mod settings;
+#[path = "windows_writing_review.rs"]
+mod writing_review;
 #[cfg(feature = "native-smoke")]
 pub fn smoke(output: &std::path::Path) -> Result<i32> {
     native_smoke::run(output)
@@ -226,6 +228,7 @@ struct Shell {
     overlay: overlay::Overlay,
     chooser: ChoiceWindow,
     accessory: accessory::Accessory,
+    writing_review: writing_review::WritingReviewOverlay,
     models: Vec<Value>,
     rules: Vec<String>,
     editing_rule: Option<String>,
@@ -333,6 +336,7 @@ impl Shell {
                 overlay: overlay::Overlay::new(instance)?,
                 chooser: ChoiceWindow::new(instance)?,
                 accessory: accessory::Accessory::new(instance)?,
+                writing_review: writing_review::WritingReviewOverlay::new(instance)?,
                 models: vec![],
                 rules: vec![],
                 editing_rule: None,
@@ -2283,7 +2287,18 @@ impl Shell {
                 self.disarm();
                 if event["hide_accessory"] == true {
                     self.accessory.hide();
+                    self.writing_review.clear();
                 }
+            }
+            "writing_review" => {
+                if self.welcome.is_some() || self.closing {
+                    self.writing_review.clear();
+                } else {
+                    self.writing_review.present(&event);
+                }
+            }
+            "writing_review_clear" => {
+                self.writing_review.clear();
             }
             "models" => {
                 let old = self
@@ -2373,12 +2388,19 @@ impl Shell {
         }
         self.poll_operations()?;
         self.accessory.revalidate();
+        self.writing_review.revalidate();
+        if self.welcome.is_some() || self.closing {
+            self.writing_review.clear();
+        }
         if self.welcome.is_some() || self.closing || !self.last_config.show_accessory {
             self.accessory.hide();
         }
         for choice in self.chooser.take_actions() {
             self.controller
                 .send(Command::Action(Action::Choice(choice)))?;
+        }
+        for command in self.writing_review.take_actions() {
+            self.controller.send(command)?;
         }
         if self.preview_closing {
             self.stop_preview()?;

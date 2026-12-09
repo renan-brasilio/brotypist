@@ -64,6 +64,7 @@ pub(super) enum UiAction {
     UpdateCancel,
     UpdateInstall,
     Native(String),
+    WritingReviewOpen(usize),
     WelcomeNext,
     WelcomeBack,
     PreviewChanged,
@@ -215,6 +216,7 @@ struct Shell {
     welcome: welcome::WelcomeWindow,
     models: models::ModelWindow,
     overlay: overlay::Presentation,
+    writing_review: overlay::WritingReviewOverlay,
     tray: Option<tray::Tray>,
     tray_available: bool,
     clipboard: Option<system::ClipboardService>,
@@ -269,6 +271,7 @@ impl Shell {
     fn begin_quit(&mut self) {
         self.quitting = true;
         self.overlay.clear();
+        self.writing_review.clear();
         self.welcome.hide();
         self.tray_available = false;
         if let Some(menu) = self.field_menu.take() {
@@ -619,6 +622,11 @@ impl Shell {
                 }
             }
             UiAction::Native(id) => self.native(&id)?,
+            UiAction::WritingReviewOpen(index) => {
+                if !self.owns_focus() && !self.quitting {
+                    self.writing_review.toggle(index);
+                }
+            }
             UiAction::WelcomeNext => {
                 if self.welcome.can_continue(&self.controller.config()) {
                     if self.welcome.step() == 4 {
@@ -948,7 +956,18 @@ impl Shell {
                         self.overlay.present(event, &self.controller);
                     }
                 }
+                "writing_review" => {
+                    if self.owns_focus() || self.quitting {
+                        self.writing_review.clear();
+                    } else {
+                        self.writing_review.present(&event);
+                    }
+                }
+                "writing_review_clear" => self.writing_review.clear(),
                 "clear" | "hide" => {
+                    if self.owns_focus() {
+                        self.writing_review.clear();
+                    }
                     self.overlay.clear();
                     let _ = self.controller.hide_native();
                 }
@@ -1058,6 +1077,7 @@ impl Shell {
                     self.controller.set_wakeup(None);
                     self.tray.take();
                     self.overlay.clear();
+                    self.writing_review.clear();
                     self.clipboard.take();
                     self.power.take();
                     self.stopped = true;
@@ -1135,6 +1155,7 @@ fn create_shell(config: Config, options: LaunchOptions) -> Result<Rc<RefCell<She
     let models = models::ModelWindow::new(&sender);
     let overlay = overlay::Presentation::new(&sender);
     overlay.set_paint_reporter(Some(controller.paint_reporter()));
+    let writing_review = overlay::WritingReviewOverlay::new(&sender);
     let tray = if options.no_tray {
         None
     } else {
@@ -1150,6 +1171,7 @@ fn create_shell(config: Config, options: LaunchOptions) -> Result<Rc<RefCell<She
         welcome,
         models,
         overlay,
+        writing_review,
         tray,
         tray_available,
         clipboard: Some(clipboard),

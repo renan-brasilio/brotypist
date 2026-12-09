@@ -135,10 +135,16 @@ pub struct Overlay {
 }
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     // No panic may cross the system ABI into the window manager.
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         dispatch(hwnd, msg, wp, lp)
-    }))
-    .unwrap_or_else(|_| unsafe { DefWindowProcW(hwnd, msg, wp, lp) })
+    })) {
+        Ok(result) => result,
+        Err(_) => {
+            #[cfg(feature = "native-smoke")]
+            eprintln!("[windows-overlay] WndProc panic caught on msg={msg}");
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+    }
 }
 unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_NCHITTEST {
@@ -172,7 +178,17 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 let old = SelectObject(dc, p.font.into());
                 SetBkMode(dc, TRANSPARENT);
                 SetTextColor(dc, p.color);
-                p.painted.set(TextOutW(dc, 0, p.y, &p.text).as_bool());
+                let ok = TextOutW(dc, 0, p.y, &p.text).as_bool();
+                p.painted.set(ok);
+                #[cfg(feature = "native-smoke")]
+                if !ok {
+                    eprintln!(
+                        "[windows-overlay] WM_PAINT TextOutW failed dc={:?} len={} err={:?}",
+                        dc.0,
+                        p.text.len(),
+                        GetLastError()
+                    );
+                }
                 // WM_PAINT may be queued across replacement or hiding. Its
                 // identity lives beside the text being drawn, never in a
                 // presentation receipt or a later lookup of the current view.
@@ -424,17 +440,23 @@ impl Overlay {
                 tm.tmHeight,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             )?;
-            let _ = InvalidateRect(Some(self.window), None, true);
-            let _ = UpdateWindow(self.window);
+            let inval_ok = InvalidateRect(Some(self.window), None, true).as_bool();
+            let update_ok = UpdateWindow(self.window).as_bool();
             let painted = (*self.paint).painted.get();
             let visible = IsWindowVisible(self.window).as_bool();
             let current_fg = GetForegroundWindow();
+            let userdata = GetWindowLongPtrW(self.window, GWLP_USERDATA);
+            let mut client = RECT::default();
+            let _ = GetClientRect(self.window, &mut client);
             ensure!(
                 painted && visible && current_fg == self.foreground,
-                "Presentation refused (painted={painted}, visible={visible}, fg_match={}, fg={:?}, expected={:?})",
+                "Presentation refused (painted={painted}, visible={visible}, fg_match={}, fg={:?}, expected={:?}, inval={inval_ok}, update={update_ok}, userdata_match={}, client={}x{})",
                 current_fg == self.foreground,
                 current_fg.0,
-                self.foreground.0
+                self.foreground.0,
+                userdata == self.paint as isize,
+                client.right - client.left,
+                client.bottom - client.top
             );
             Ok(text)
         }

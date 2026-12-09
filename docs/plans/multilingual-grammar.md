@@ -34,3 +34,5 @@
 
 - Wire the preview and verified replace into Windows and Linux when the target can revalidate and replace the exact range. Keep CLI checking available where desktop replacement is unavailable. Use owned app fixtures before broadening compatibility claims, including separate X11 and Wayland evidence.
 - Document the shortcut, what text is sent to the model, size limits, the review step, and per-platform support in `README.md`. Update `docs/rust-migration/parity.md` and the changelog once acceptance evidence exists.
+
+**Phase 4 implementation status** — Added native non-activating writing-review underline strips and Apply/Dismiss review popups plus the canonical **Grammar & wording suggestions** settings control on Windows (`ui/windows_writing_review.rs`, `ui/windows_settings.rs`) and Linux X11 (`ui/linux_overlay.rs`, `ui/linux_settings.rs`, keeping Wayland popup-free and baseline AT-SPI fail-closed without atomic replacement). Documented CLI and cross-platform desktop scope, privacy limits, and review workflow in `README.md`. Live owned Windows/Linux writing-review fixture acceptance and release changelog entry remain gated on platform evidence.

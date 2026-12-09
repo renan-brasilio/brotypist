@@ -1,8 +1,10 @@
 //! X11-only nonactivating presentation. Wayland never creates this popup.
 use super::*;
 use crate::core::{Authority, InlineRender, Rect, SnapshotKey};
+use crate::grammar::ReviewKind;
 use crate::runtime::{PaintObservation, PaintReporter, PresentationLane};
 use glib::translate::{ToGlibPtr, from_glib};
+use serde::Deserialize;
 use std::time::Instant;
 
 mod x11_focus {
@@ -1044,6 +1046,354 @@ fn popup(mouse_through: bool) -> gtk::Window {
         }
     });
     w
+}
+
+const REVIEW_MARKS: usize = 3;
+const REVIEW_STRIP_HEIGHT: i32 = 8;
+const REVIEW_LINE_HEIGHT: f64 = 3.;
+const REVIEW_POPUP_WIDTH: i32 = 320;
+const REVIEW_POPUP_HEIGHT: i32 = 190;
+
+fn review_color(kind: ReviewKind) -> (f64, f64, f64) {
+    match kind {
+        ReviewKind::Grammar => (0.90, 0.22, 0.21),
+        ReviewKind::Style => (0.18, 0.49, 0.20),
+    }
+}
+
+fn review_header(kind: ReviewKind) -> &'static str {
+    match kind {
+        ReviewKind::Grammar => "Grammar correction",
+        ReviewKind::Style => "Wording suggestion",
+    }
+}
+
+fn review_text(text: &str) -> gtk::Label {
+    let label = gtk::Label::new(Some(text));
+    label.set_xalign(0.);
+    label.set_line_wrap(true);
+    label.set_line_wrap_mode(pango::WrapMode::WordChar);
+    label.set_lines(2);
+    label.set_ellipsize(pango::EllipsizeMode::End);
+    label
+}
+
+#[derive(Deserialize)]
+struct ReviewOffer {
+    id: u64,
+    #[serde(default)]
+    marks: Vec<ReviewMark>,
+}
+
+#[derive(Deserialize)]
+struct ReviewMark {
+    rect: Rect,
+    edit: ReviewEditSpec,
+}
+
+#[derive(Deserialize)]
+struct ReviewEditSpec {
+    kind: ReviewKind,
+    original: String,
+    replacement: String,
+}
+
+struct StripFrame {
+    kind: ReviewKind,
+    width: i32,
+}
+
+type ReviewStrip = (
+    gtk::Window,
+    gtk::DrawingArea,
+    Rc<RefCell<Option<StripFrame>>>,
+);
+
+struct ReviewSurfaces {
+    strips: [ReviewStrip; REVIEW_MARKS],
+    popup: gtk::Window,
+    popup_content: RefCell<Option<gtk::Box>>,
+}
+
+impl ReviewSurfaces {
+    fn new(sender: &Sender) -> Self {
+        let strips: [ReviewStrip; REVIEW_MARKS] = std::array::from_fn(|index| {
+            let window = popup(false);
+            let area = gtk::DrawingArea::new();
+            let events = gtk::EventBox::new();
+            events.add(&area);
+            window.add(&events);
+            let tx = sender.clone();
+            events.connect_button_press_event(move |_, _| {
+                let _ = tx.send(UiAction::WritingReviewOpen(index));
+                glib::Propagation::Proceed
+            });
+            let frame: Rc<RefCell<Option<StripFrame>>> = Rc::new(RefCell::new(None));
+            let draw_frame = frame.clone();
+            area.connect_draw(move |_, cr| {
+                cr.set_operator(cairo::Operator::Source);
+                cr.set_source_rgba(0., 0., 0., 0.);
+                let _ = cr.paint();
+                let borrow = draw_frame.borrow();
+                let Some(f) = borrow.as_ref() else {
+                    return glib::Propagation::Stop;
+                };
+                cr.set_operator(cairo::Operator::Over);
+                let (r, g, b) = review_color(f.kind);
+                cr.set_source_rgb(r, g, b);
+                cr.rectangle(0., 0., f64::from(f.width), REVIEW_LINE_HEIGHT);
+                let _ = cr.fill();
+                glib::Propagation::Stop
+            });
+            (window, area, frame)
+        });
+        Self {
+            strips,
+            popup: popup(false),
+            popup_content: RefCell::new(None),
+        }
+    }
+
+    fn show_strip(&self, index: usize, anchor: Rect, kind: ReviewKind) {
+        let (window, area, frame) = &self.strips[index];
+        let Some((monitor, scale)) = native_monitor(anchor) else {
+            *frame.borrow_mut() = None;
+            window.hide();
+            return;
+        };
+        let bounds = monitor.geometry();
+        let width = ((anchor[2] / scale).round() as i32).max(12);
+        let x = (anchor[0] / scale).round() as i32;
+        let y = ((anchor[1] + anchor[3]) / scale).round() as i32;
+        if x < bounds.x()
+            || y < bounds.y()
+            || x + width > bounds.x() + bounds.width()
+            || y + REVIEW_STRIP_HEIGHT > bounds.y() + bounds.height()
+        {
+            *frame.borrow_mut() = None;
+            window.hide();
+            return;
+        }
+        *frame.borrow_mut() = Some(StripFrame { kind, width });
+        area.set_size_request(width, REVIEW_STRIP_HEIGHT);
+        window.resize(width, REVIEW_STRIP_HEIGHT);
+        window.move_(x, y);
+        window.show_all();
+        window.move_(x, y);
+        area.queue_draw();
+    }
+
+    fn hide_strips(&self) {
+        for (window, _, frame) in &self.strips {
+            *frame.borrow_mut() = None;
+            window.hide();
+        }
+    }
+
+    fn close_popup(&self) {
+        if let Some(content) = self.popup_content.borrow_mut().take() {
+            self.popup.remove(&content);
+        }
+        self.popup.hide();
+    }
+
+    /// Returns false when the mark has no on-screen room for the popup.
+    fn show_popup(
+        &self,
+        id: u64,
+        index: usize,
+        edit: &ReviewEditSpec,
+        anchor: Rect,
+        sender: &Sender,
+    ) -> bool {
+        let Some((monitor, scale)) = native_monitor(anchor) else {
+            return false;
+        };
+        let bounds = monitor.workarea();
+        let max_x = (bounds.x() + bounds.width() - REVIEW_POPUP_WIDTH).max(bounds.x());
+        let x = ((anchor[0] / scale).round() as i32).clamp(bounds.x(), max_x);
+        let mut y = ((anchor[1] + anchor[3]) / scale).round() as i32 + 6;
+        if y + REVIEW_POPUP_HEIGHT > bounds.y() + bounds.height() {
+            y = (anchor[1] / scale).round() as i32 - REVIEW_POPUP_HEIGHT - 6;
+        }
+        if y < bounds.y() || x + REVIEW_POPUP_WIDTH > bounds.x() + bounds.width() {
+            return false;
+        }
+        self.close_popup();
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        content.set_margin_top(10);
+        content.set_margin_bottom(10);
+        content.set_margin_start(12);
+        content.set_margin_end(12);
+        let header = gtk::Label::new(None);
+        header.set_markup(&format!("<b>{}</b>", review_header(edit.kind)));
+        header.set_xalign(0.);
+        let original = review_text(&edit.original);
+        let replacement = review_text(&edit.replacement);
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        actions.set_halign(gtk::Align::End);
+        let dismiss = button(
+            "Dismiss",
+            sender,
+            UiAction::Command(Command::DismissWritingReview { id, index }),
+        );
+        dismiss.set_can_focus(false);
+        let apply = button(
+            "Apply",
+            sender,
+            UiAction::Command(Command::ApplyWritingReview { id, index }),
+        );
+        apply.set_can_focus(false);
+        let popup = self.popup.clone();
+        dismiss.connect_clicked(move |_| popup.hide());
+        let popup = self.popup.clone();
+        apply.connect_clicked(move |_| popup.hide());
+        actions.pack_start(&dismiss, false, false, 0);
+        actions.pack_start(&apply, false, false, 0);
+        content.pack_start(&header, false, false, 0);
+        content.pack_start(&original, false, false, 0);
+        content.pack_start(&replacement, false, false, 0);
+        content.pack_start(&actions, false, false, 0);
+        self.popup.add(&content);
+        *self.popup_content.borrow_mut() = Some(content);
+        self.popup.resize(REVIEW_POPUP_WIDTH, REVIEW_POPUP_HEIGHT);
+        self.popup.move_(x, y);
+        self.popup.show_all();
+        self.popup.move_(x, y);
+        true
+    }
+}
+
+/// X11-only underlines for the writing-review offer. Wayland never creates
+/// these popups; present() only clears state there.
+pub(super) struct WritingReviewOverlay {
+    sender: Sender,
+    surfaces: Option<ReviewSurfaces>,
+    offer: Option<ReviewOffer>,
+    open: Option<usize>,
+}
+
+impl WritingReviewOverlay {
+    pub(super) fn new(sender: &Sender) -> Self {
+        let display = gdk::Display::default();
+        let active = display
+            .as_ref()
+            .is_some_and(|d| d.type_().name().contains("X11"))
+            && !crate::platform::wayland::is_prepared()
+            && std::env::var("XDG_SESSION_TYPE").as_deref() != Ok("wayland");
+        let composited =
+            gdk::Screen::default().is_some_and(|s| s.is_composited() && s.rgba_visual().is_some());
+        Self {
+            sender: sender.clone(),
+            surfaces: (active && composited).then(|| ReviewSurfaces::new(sender)),
+            offer: None,
+            open: None,
+        }
+    }
+
+    pub(super) fn present(&mut self, event: &Value) {
+        let prev_open = self.open.take().and_then(|index| {
+            let mark = self.offer.as_ref()?.marks.get(index)?;
+            Some((
+                mark.edit.kind,
+                mark.edit.original.clone(),
+                mark.edit.replacement.clone(),
+            ))
+        });
+        self.clear();
+        let Ok(offer) = ReviewOffer::deserialize(event) else {
+            return;
+        };
+        if offer.id == 0 || offer.marks.is_empty() || offer.marks.len() > REVIEW_MARKS {
+            return;
+        }
+        self.offer = Some(offer);
+        self.show_strips();
+        // Geometry-only refreshes republish with a new id; the popup survives
+        // while the same edit is still offered, and hides when it is gone.
+        let reopen = prev_open.and_then(|(kind, original, replacement)| {
+            self.offer.as_ref()?.marks.iter().position(|mark| {
+                mark.edit.kind == kind
+                    && mark.edit.original == original
+                    && mark.edit.replacement == replacement
+            })
+        });
+        if let Some(index) = reopen {
+            self.show_popup(index);
+        }
+    }
+
+    fn show_strips(&self) {
+        let Some(surfaces) = &self.surfaces else {
+            return;
+        };
+        let Some(offer) = &self.offer else {
+            return;
+        };
+        for (index, mark) in offer.marks.iter().enumerate() {
+            surfaces.show_strip(index, mark.rect, mark.edit.kind);
+        }
+    }
+
+    pub(super) fn toggle(&mut self, index: usize) {
+        if self.open == Some(index) {
+            self.close_popup();
+        } else {
+            self.show_popup(index);
+        }
+    }
+
+    fn show_popup(&mut self, index: usize) {
+        let Some(surfaces) = &self.surfaces else {
+            return;
+        };
+        if surfaces
+            .strips
+            .get(index)
+            .is_none_or(|strip| strip.2.borrow().is_none())
+        {
+            return;
+        }
+        let Some((id, anchor, edit)) = self.offer.as_ref().and_then(|offer| {
+            offer
+                .marks
+                .get(index)
+                .map(|mark| (offer.id, mark.rect, &mark.edit))
+        }) else {
+            return;
+        };
+        if surfaces.show_popup(id, index, edit, anchor, &self.sender) {
+            self.open = Some(index);
+        }
+    }
+
+    fn close_popup(&mut self) {
+        self.open = None;
+        if let Some(surfaces) = &self.surfaces {
+            surfaces.close_popup();
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.offer = None;
+        self.open = None;
+        if let Some(surfaces) = &self.surfaces {
+            surfaces.hide_strips();
+            surfaces.close_popup();
+        }
+    }
+}
+
+impl Drop for WritingReviewOverlay {
+    fn drop(&mut self) {
+        self.clear();
+        if let Some(surfaces) = &self.surfaces {
+            for (window, _, _) in &surfaces.strips {
+                window.destroy();
+            }
+            surfaces.popup.destroy();
+        }
+    }
 }
 #[cfg(test)]
 mod tests {
