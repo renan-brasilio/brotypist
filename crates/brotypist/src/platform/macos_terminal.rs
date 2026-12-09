@@ -243,6 +243,15 @@ impl Automation {
         direct: &Event,
         parameters: &[(&str, &Event)],
     ) -> Result<Event> {
+        objc2::rc::autoreleasepool(|_| self.send_inner(class, id, direct, parameters))
+    }
+    fn send_inner(
+        &self,
+        class: &str,
+        id: &str,
+        direct: &Event,
+        parameters: &[(&str, &Event)],
+    ) -> Result<Event> {
         let remaining = self
             .deadline
             .saturating_duration_since(Instant::now())
@@ -685,6 +694,9 @@ pub struct TerminalContextTicket {
 }
 impl TerminalContextTicket {
     fn observe(&self) -> Result<bool> {
+        objc2::rc::autoreleasepool(|_| self.observe_inner())
+    }
+    fn observe_inner(&self) -> Result<bool> {
         // Freshness protects every independently consented source, not just
         // screen context. The only text re-read here is the signed unsent row.
         if !self.lease.valid() {
@@ -1406,8 +1418,8 @@ impl TerminalIntegration for TerminalAdapter {
             let part: String = span.chars().skip(half).collect();
             let whole_units = span.encode_utf16().count();
             let part_units = part.encode_utf16().count();
-            if !part.trim().is_empty() {
-                if let (Some(whole), Some(part_rect)) = (
+            if !part.trim().is_empty()
+                && let (Some(whole), Some(part_rect)) = (
                     field.bounds_for_range(AxRange {
                         location: location - whole_units,
                         length: whole_units,
@@ -1459,13 +1471,11 @@ impl TerminalIntegration for TerminalAdapter {
                         )? && self.context_matches(services, &snapshot)?)
                     });
                     self.appearance = appearance;
-                    if let Ok(Some(render)) = rendered {
-                        if render.valid(snapshot.caret_rect) && render.suffix.is_empty() {
+                    if let Ok(Some(render)) = rendered
+                        && render.valid(snapshot.caret_rect) && render.suffix.is_empty() {
                             snapshot.inline_render = Some(render)
                         }
-                    }
                 }
-            }
         }
         if !self.context_matches(services, &snapshot)? {
             self.lease = None;

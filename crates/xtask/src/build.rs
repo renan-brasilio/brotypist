@@ -536,11 +536,14 @@ fn sign_macos(
 ) -> Result<()> {
     let identity = std::env::var("INKLOW_CODESIGN_IDENTITY").context("INKLOW_CODESIGN_IDENTITY must explicitly select the existing authorized signing identity (or '-' for a deliberate local ad-hoc build)")?;
     ensure!(!identity.trim().is_empty(), "empty code signing identity");
+    let use_timestamp = identity != "-";
     for library in libraries {
-        run(Command::new("/usr/bin/codesign")
-            .args(["--force", "--sign"])
-            .arg(&identity)
-            .arg(library))?;
+        let mut command = Command::new("/usr/bin/codesign");
+        command.args(["--force", "--sign"]).arg(&identity);
+        if use_timestamp {
+            command.arg("--timestamp");
+        }
+        run(command.arg(library))?;
     }
     for binary in binaries {
         let mut command = Command::new("/usr/bin/codesign");
@@ -548,6 +551,9 @@ fn sign_macos(
             .args(["--force", "--sign"])
             .arg(&identity)
             .args(["--options", "runtime"]);
+        if use_timestamp {
+            command.arg("--timestamp");
+        }
         if binary.file_name().and_then(|p| p.to_str()) != Some("BroTypist-updater") {
             command
                 .arg("--entitlements")
@@ -555,7 +561,8 @@ fn sign_macos(
         }
         run(command.arg(binary))?;
     }
-    run(Command::new("/usr/bin/codesign")
+    let mut bundle_sign = Command::new("/usr/bin/codesign");
+    bundle_sign
         .args(["--force", "--sign"])
         .arg(&identity)
         .args([
@@ -565,8 +572,11 @@ fn sign_macos(
             "runtime",
             "--entitlements",
         ])
-        .arg(root.join("packaging/macos/entitlements.plist"))
-        .arg(bundle))?;
+        .arg(root.join("packaging/macos/entitlements.plist"));
+    if use_timestamp {
+        bundle_sign.arg("--timestamp");
+    }
+    run(bundle_sign.arg(bundle))?;
     run(Command::new("/usr/bin/codesign")
         .args(["--verify", "--deep", "--strict"])
         .arg(bundle))?;

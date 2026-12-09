@@ -1,19 +1,27 @@
 //! Credential-free signed releases, cancellable transport and explicitly requested updates.
 use crate::{
     update_install::{self, Handoff, Installation},
-    update_keys::{APP_ID, PUBLISHER_PUBLIC_KEY, REPOSITORY},
+    update_keys::REPOSITORY,
 };
-use anyhow::{Context, Result, anyhow, bail, ensure};
+pub use crate::update_manifest::{
+    MAX_ARCHIVE_ENTRIES, MAX_MANIFEST_BYTES, MAX_PACKAGE_BYTES, MAX_SIGNATURE_BYTES,
+    MAX_UNPACKED_BYTES, UpdateAsset, UpdateRelease, verify_manifest,
+};
+#[cfg(test)]
+pub(crate) use crate::update_manifest::verify_test_manifest;
+pub(crate) use crate::update_manifest::{
+    lower_hex, private_directory, strict_json, validate_asset, version, write_private,
+};
+#[cfg(test)]
+use crate::update_keys::APP_ID;
+#[cfg(test)]
+use crate::update_manifest::verify_with_key;
+#[cfg(test)]
 use base64::{Engine, engine::general_purpose::STANDARD};
-use ed25519_dalek::{Signature, VerifyingKey};
-use serde::{
-    Deserialize, Serialize,
-    de::{self, MapAccess, SeqAccess, Visitor},
-};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
@@ -23,11 +31,6 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
-pub const MAX_SIGNATURE_BYTES: usize = 128;
-pub const MAX_PACKAGE_BYTES: u64 = 512 * 1024 * 1024;
-pub const MAX_UNPACKED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-pub const MAX_ARCHIVE_ENTRIES: usize = 20_000;
 const CHECK_INTERVAL: Duration = Duration::from_secs(86400);
 const ALLOWED_HOSTS: &[&str] = &[
     "github.com",
@@ -35,220 +38,6 @@ const ALLOWED_HOSTS: &[&str] = &[
     "objects.githubusercontent.com",
     "github-releases.githubusercontent.com",
 ];
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct UpdateAsset {
-    pub name: String,
-    pub target: String,
-    pub format: String,
-    pub size: u64,
-    pub sha256: String,
-}
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct UpdateRelease {
-    pub version: String,
-    pub source_commit: String,
-    pub assets: Vec<UpdateAsset>,
-}
-impl UpdateRelease {
-    pub fn release_url(&self) -> Result<String> {
-        version(&self.version)?;
-        Ok(format!(
-            "https://github.com/{REPOSITORY}/releases/tag/v{}",
-            self.version
-        ))
-    }
-}
-
-pub(crate) fn version(text: &str) -> Result<[u32; 3]> {
-    let parts: Vec<_> = text.split('.').collect();
-    ensure!(
-        parts.len() == 3,
-        "The update version is not a supported stable version."
-    );
-    let mut result = [0; 3];
-    for (i, part) in parts.into_iter().enumerate() {
-        ensure!(
-            !part.is_empty()
-                && part.len() <= 9
-                && part.bytes().all(|c| c.is_ascii_digit())
-                && (part == "0" || !part.starts_with('0')),
-            "The update version is not a supported stable version."
-        );
-        result[i] = part.parse()?;
-    }
-    Ok(result)
-}
-pub(crate) fn lower_hex(text: &str, count: usize) -> bool {
-    text.len() == count
-        && text
-            .bytes()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-}
-
-// serde_json::Value alone accepts last-key-wins objects. This visitor checks every
-// object, including those nested inside arrays, before any schema deserialization.
-struct StrictValue(Value);
-impl<'de> Deserialize<'de> for StrictValue {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        struct StrictVisitor;
-        impl<'de> Visitor<'de> for StrictVisitor {
-            type Value = StrictValue;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("JSON without duplicate fields")
-            }
-            fn visit_bool<E: de::Error>(self, v: bool) -> std::result::Result<Self::Value, E> {
-                Ok(StrictValue(v.into()))
-            }
-            fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
-                Ok(StrictValue(v.into()))
-            }
-            fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
-                Ok(StrictValue(v.into()))
-            }
-            fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<Self::Value, E> {
-                serde_json::Number::from_f64(v)
-                    .map(|n| StrictValue(Value::Number(n)))
-                    .ok_or_else(|| E::custom("nonfinite JSON number"))
-            }
-            fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
-                Ok(StrictValue(v.into()))
-            }
-            fn visit_string<E: de::Error>(self, v: String) -> std::result::Result<Self::Value, E> {
-                Ok(StrictValue(v.into()))
-            }
-            fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
-                Ok(StrictValue(Value::Null))
-            }
-            fn visit_none<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
-                Ok(StrictValue(Value::Null))
-            }
-            fn visit_seq<A: SeqAccess<'de>>(
-                self,
-                mut a: A,
-            ) -> std::result::Result<Self::Value, A::Error> {
-                let mut out = Vec::new();
-                while let Some(StrictValue(v)) = a.next_element()? {
-                    out.push(v);
-                }
-                Ok(StrictValue(Value::Array(out)))
-            }
-            fn visit_map<A: MapAccess<'de>>(
-                self,
-                mut a: A,
-            ) -> std::result::Result<Self::Value, A::Error> {
-                let mut out = serde_json::Map::new();
-                while let Some((k, StrictValue(v))) = a.next_entry::<String, StrictValue>()? {
-                    if out.insert(k, v).is_some() {
-                        return Err(de::Error::custom("duplicate metadata field"));
-                    }
-                }
-                Ok(StrictValue(Value::Object(out)))
-            }
-        }
-        d.deserialize_any(StrictVisitor)
-    }
-}
-pub(crate) fn strict_json(data: &[u8]) -> Result<Value> {
-    Ok(serde_json::from_slice::<StrictValue>(data)?.0)
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Manifest {
-    schema: u32,
-    application: String,
-    version: String,
-    source_commit: String,
-    assets: Vec<UpdateAsset>,
-}
-fn asset_suffix(target: &str, format: &str) -> Option<&'static str> {
-    match (target, format) {
-        ("macos-arm64", "zip") => Some("macos-arm64.zip"),
-        ("macos-arm64", "dmg") => Some("macos-arm64.dmg"),
-        ("linux-x86_64", "tar.gz") => Some("linux-amd64.tar.gz"),
-        ("linux-x86_64", "deb") => Some("linux-amd64.deb"),
-        _ => None,
-    }
-}
-fn validate_asset(asset: &UpdateAsset, release: &str) -> Result<()> {
-    let suffix = asset_suffix(&asset.target, &asset.format)
-        .context("The update platform is unsupported.")?;
-    ensure!(
-        asset.name == format!("BroTypist-{release}-{suffix}"),
-        "The update asset does not match its platform and version."
-    );
-    ensure!(
-        asset.size > 0 && asset.size <= MAX_PACKAGE_BYTES && lower_hex(&asset.sha256, 64),
-        "Invalid update package size or digest."
-    );
-    Ok(())
-}
-pub fn verify_manifest(data: &[u8], signature: &[u8]) -> Result<UpdateRelease> {
-    let key: [u8; 32] = STANDARD
-        .decode(PUBLISHER_PUBLIC_KEY)?
-        .try_into()
-        .map_err(|_| anyhow!("Invalid publisher identity."))?;
-    verify_with_key(data, signature, &key)
-}
-fn verify_with_key(data: &[u8], signature: &[u8], key: &[u8; 32]) -> Result<UpdateRelease> {
-    ensure!(
-        !data.is_empty()
-            && data.len() <= MAX_MANIFEST_BYTES
-            && !signature.is_empty()
-            && signature.len() <= MAX_SIGNATURE_BYTES,
-        "Update metadata exceeds its allowed bounds."
-    );
-    let first = signature
-        .iter()
-        .position(|c| *c != b'\r' && *c != b'\n')
-        .unwrap_or(signature.len());
-    let last = signature
-        .iter()
-        .rposition(|c| *c != b'\r' && *c != b'\n')
-        .map_or(first, |i| i + 1);
-    let encoded = &signature[first..last];
-    let raw = STANDARD
-        .decode(encoded)
-        .context("The update publisher signature could not be verified.")?;
-    let sig = Signature::from_slice(&raw).context("Invalid update signature length.")?;
-    VerifyingKey::from_bytes(key)?
-        .verify_strict(data, &sig)
-        .context("The update publisher signature could not be verified.")?;
-    let manifest: Manifest = serde_json::from_value(strict_json(data)?)?;
-    ensure!(
-        manifest.schema == 1 && manifest.application == APP_ID,
-        "The update is not for this application or schema."
-    );
-    version(&manifest.version)?;
-    ensure!(
-        lower_hex(&manifest.source_commit, 40) && (1..=4).contains(&manifest.assets.len()),
-        "Invalid release source or asset inventory."
-    );
-    let mut names = HashSet::new();
-    for asset in &manifest.assets {
-        validate_asset(asset, &manifest.version)?;
-        ensure!(
-            names.insert(&asset.name),
-            "The signed update contains duplicate packages."
-        );
-    }
-    Ok(UpdateRelease {
-        version: manifest.version,
-        source_commit: manifest.source_commit,
-        assets: manifest.assets,
-    })
-}
-
-#[cfg(test)]
-pub(crate) fn verify_test_manifest(
-    data: &[u8],
-    signature: &[u8],
-    key: &[u8; 32],
-) -> Result<UpdateRelease> {
-    verify_with_key(data, signature, key)
-}
 
 #[derive(Clone, Default)]
 pub struct DownloadCancellation(CancellationToken);
@@ -427,23 +216,6 @@ pub fn fetch_release(cancel: &DownloadCancellation) -> Result<(UpdateRelease, Ve
         Ok((verify_manifest(&data, &sig)?, data, sig))
     })
 }
-pub(crate) fn private_directory(path: &Path) -> Result<()> {
-    update_install::no_symlink_components(path)?;
-    crate::paths::private_directory(path)?;
-    update_install::require_private_directory(path)
-}
-pub(crate) fn write_private(path: &Path, data: &[u8]) -> Result<()> {
-    let parent = path.parent().context("Missing private staging parent.")?;
-    update_install::no_symlink_components(path)?;
-    let mut temp = tempfile::Builder::new()
-        .prefix(".update-record-")
-        .tempfile_in(parent)?;
-    temp.write_all(data)?;
-    temp.as_file().sync_all()?;
-    temp.persist(path).map_err(|e| e.error)?;
-    File::open(parent)?.sync_all()?;
-    Ok(())
-}
 struct DownloadSink {
     temporary: tempfile::NamedTempFile,
     destination: PathBuf,
@@ -615,7 +387,12 @@ impl UpdateService {
     }
     fn at(root: PathBuf, installation: Installation, current: &str) -> Result<Self> {
         version(current)?;
-        let status = json!({"state":"idle","current_version":current,"version":"","message":"Updates have not been checked.","received":0,"total":0,"install_kind":installation.kind,"installable":installation.installable,"install_reason":installation.reason,"release_url":""});
+        let message = installation
+            .path
+            .as_deref()
+            .and_then(update_install::inspect_interrupted_update)
+            .unwrap_or_else(|| "Updates have not been checked.".into());
+        let status = json!({"state":"idle","current_version":current,"version":"","message":message,"received":0,"total":0,"install_kind":installation.kind,"installable":installation.installable,"install_reason":installation.reason,"release_url":""});
         Ok(Self {
             root,
             installation,
@@ -637,7 +414,11 @@ impl UpdateService {
         })
     }
     pub fn snapshot(&self) -> Value {
-        self.state.lock().unwrap().status.clone()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .status
+            .clone()
     }
     fn launch(
         state: &mut State,
@@ -648,7 +429,7 @@ impl UpdateService {
         state.cancel = cancel.clone();
         state.worker = Some(thread::Builder::new().name("brotypist-update".into()).spawn(move || {
             if operation(cancel.clone()).is_err() {
-                let mut s = shared.lock().unwrap();
+                let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
                 if !s.closed { s.status["state"] = if cancel.is_cancelled() { "cancelled" } else { "error" }.into(); s.status["message"] = if cancel.is_cancelled() { "The update operation was cancelled." } else { "The update could not be completed securely. Your installed app was not changed." }.into(); }
             }
         })?);
@@ -661,7 +442,7 @@ impl UpdateService {
         self.start_check_with_policy(true)
     }
     pub fn start_check_with_policy(&self, automatic: bool) -> Result<()> {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if automatic
             && (s.closed
                 || s.next_automatic.is_some_and(|t| Instant::now() < t)
@@ -689,7 +470,7 @@ impl UpdateService {
             private_directory(&root)?;
             let time = now();
             if automatic && recent_check(&root, time) {
-                let mut s = worker_shared.lock().unwrap();
+                let mut s = worker_shared.lock().unwrap_or_else(|e| e.into_inner());
                 cancel.check()?;
                 if !s.closed {
                     let state = if let Some(r) = &s.release {
@@ -714,7 +495,7 @@ impl UpdateService {
                 &serde_json::to_vec(&json!({"checked_at":time}))?,
             )?;
             let (release, data, signature) = fetch_release(&cancel)?;
-            let mut s = worker_shared.lock().unwrap();
+            let mut s = worker_shared.lock().unwrap_or_else(|e| e.into_inner());
             cancel.check()?;
             if s.closed {
                 return Ok(());
@@ -739,7 +520,7 @@ impl UpdateService {
         })
     }
     pub fn start_download(&self) -> Result<()> {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         ensure!(!s.closed, "The update service has closed.");
         if s.worker.as_ref().is_some_and(|w| !w.is_finished()) {
             return Ok(());
@@ -769,11 +550,32 @@ impl UpdateService {
         s.status["message"] = "Downloading and verifying the update.".into();
         s.status["received"] = 0.into();
         s.status["total"] = asset.size.into();
+        let keep_stage = s
+            .archive_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf);
         let root = self.root.clone();
         let shared = self.state.clone();
         let worker_shared = shared.clone();
         Self::launch(&mut s, shared, move |cancel| {
             private_directory(&root)?;
+            if let Ok(entries) = fs::read_dir(&root) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if keep_stage.as_deref() == Some(path.as_path()) {
+                        continue;
+                    }
+                    if path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("release-"))
+                        && path.is_dir()
+                    {
+                        let _ = fs::remove_dir_all(&path);
+                    }
+                }
+            }
             let mut builder = tempfile::Builder::new();
             builder.prefix("release-");
             #[cfg(unix)]
@@ -793,14 +595,14 @@ impl UpdateService {
                 &archive_path,
                 &cancel,
                 |received, total| {
-                    let mut s = worker_shared.lock().unwrap();
+                    let mut s = worker_shared.lock().unwrap_or_else(|e| e.into_inner());
                     if !s.closed && !cancel.is_cancelled() {
                         s.status["received"] = received.into();
                         s.status["total"] = total.into();
                     }
                 },
             )?;
-            let mut s = worker_shared.lock().unwrap();
+            let mut s = worker_shared.lock().unwrap_or_else(|e| e.into_inner());
             cancel.check()?;
             ensure!(!s.closed, "The update operation was cancelled.");
             s.status["state"] = "ready".into();
@@ -813,16 +615,15 @@ impl UpdateService {
         })
     }
     pub fn cancel(&self) {
-        let mut s = self.state.lock().unwrap();
-        if let Some(h) = &s.handoff {
-            if h.lock().unwrap().committed() {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(h) = &s.handoff
+            && h.lock().unwrap_or_else(|e| e.into_inner()).committed() {
                 return;
             }
-        }
         s.cancel.cancel();
         if s.status["state"] == "installing" {
             if let Some(h) = s.handoff.take() {
-                h.lock().unwrap().abort();
+                h.lock().unwrap_or_else(|e| e.into_inner()).abort();
             }
             s.status["state"] = "ready".into();
             s.status["message"] =
@@ -832,7 +633,7 @@ impl UpdateService {
     fn settle_worker(&self) -> Result<()> {
         let deadline = Instant::now() + Duration::from_millis(250);
         loop {
-            let mut s = self.state.lock().unwrap();
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if s.worker.as_ref().is_none_or(|w| w.is_finished()) {
                 if let Some(w) = s.worker.take() {
                     w.join()
@@ -850,7 +651,7 @@ impl UpdateService {
     }
     pub fn prepare_install(&self) -> Result<Arc<Mutex<Handoff>>> {
         self.settle_worker()?;
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         ensure!(!s.closed, "The update service has closed.");
         ensure!(
             s.status["state"] == "ready" && s.asset.as_ref().is_some_and(|a| a.format != "deb"),
@@ -873,7 +674,7 @@ impl UpdateService {
         Ok(h)
     }
     pub fn open_package_installer(&self) -> Result<()> {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         ensure!(
             !s.closed && s.status["state"] == "ready" && self.installation.kind == "linux_debian",
             "A verified Debian package must be ready first."
@@ -899,22 +700,27 @@ impl UpdateService {
         );
         let archive = s.archive_path.as_ref().context("Missing package")?;
         update_install::verify_package(archive, asset, true)?;
-        std::process::Command::new("xdg-open")
+        let mut child = std::process::Command::new("xdg-open")
             .arg(archive)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()?;
+        let _ = thread::Builder::new()
+            .name("brotypist-xdg-reap".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
         s.status["message"] = "Opening the verified package was requested. Complete the upgrade in your system installer, then restart BroTypist.".into();
         Ok(())
     }
     pub fn close(&self) -> Result<()> {
         {
-            let mut s = self.state.lock().unwrap();
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             s.closed = true;
             s.cancel.cancel();
             if let Some(h) = &s.handoff {
-                h.lock().unwrap().abort();
+                h.lock().unwrap_or_else(|e| e.into_inner()).abort();
             }
         }
         self.settle_worker()

@@ -158,6 +158,7 @@ pub struct Config {
     pub terminal_completion: bool,
     pub typo_suppression: bool,
     pub typo_fixes: bool,
+    pub writing_review: bool,
     /// "auto" follows the surrounding writing; explicit tags never imply English.
     pub writing_language: String,
     pub spelling_language: String,
@@ -240,6 +241,7 @@ impl Default for Config {
             terminal_completion: false,
             typo_suppression: false,
             typo_fixes: false,
+            writing_review: false,
             writing_language: "auto".into(),
             spelling_language: "auto".into(),
             custom_instructions: String::new(),
@@ -338,8 +340,8 @@ impl Config {
                 origin: PreferenceOrigin::App,
             };
         }
-        if let Some(host) = host {
-            if let Some(value) = self
+        if let Some(host) = host
+            && let Some(value) = self
                 .app_rules
                 .get(&format!("domain:{host}"))
                 .and_then(|rule| rule.get(preference.field()))
@@ -350,7 +352,6 @@ impl Config {
                     origin: PreferenceOrigin::Domain,
                 };
             }
-        }
         resolved
     }
 
@@ -505,6 +506,12 @@ impl Config {
         let mut active = BTreeMap::new();
         for (action, chord) in &shortcuts {
             if !chord.is_empty() {
+                ensure!(
+                    chord != "Escape"
+                        && chord != "Alt+Tab"
+                        && !(chord.len() == 1 && matches!(chord.as_bytes()[0], b'1'..=b'9')),
+                    "Shortcut {chord} is reserved for built-in dismissal, bypass, or choice selection"
+                );
                 if let Some(other) = active.insert(chord, action) {
                     bail!(
                         "Shortcut {chord} is assigned to both {other} and {action}; assign each active shortcut to only one action"
@@ -587,7 +594,8 @@ impl Config {
 
 /// Python IDNA2003-compatible nameprep followed by ASCII hostname encoding.
 pub fn normalize_domain(host: &str) -> Result<String> {
-    let folded = caseless::default_case_fold_str(host.trim().trim_end_matches('.'));
+    use crate::unicode_compat::UnicodeCaseFold;
+    let folded: String = host.trim().trim_end_matches('.').case_fold().collect();
     // RFC 3454 B.1 characters are mapped to nothing by Python's IDNA codec.
     let mapped: String = folded.chars().filter(|&c| !matches!(c, '\u{00ad}' | '\u{034f}' | '\u{1806}' | '\u{180b}'..='\u{180d}' | '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}')).nfkc().collect();
     let value =
@@ -823,11 +831,10 @@ fn config_from_json(bytes: &[u8]) -> Result<Config> {
         data.insert("use_history".into(), historical);
         if let Some(rules) = data.get_mut("app_rules").and_then(Value::as_object_mut) {
             for rule in rules.values_mut().filter_map(Value::as_object_mut) {
-                if !rule.contains_key("use_history") {
-                    if let Some(historical) = rule.get("record_history").cloned() {
+                if !rule.contains_key("use_history")
+                    && let Some(historical) = rule.get("record_history").cloned() {
                         rule.insert("use_history".into(), historical);
                     }
-                }
             }
         }
     }
@@ -863,7 +870,7 @@ fn config_from_json(bytes: &[u8]) -> Result<Config> {
             .and_then(|s| Path::new(s).file_name())
             .and_then(|s| s.to_str())
             .unwrap_or("");
-        let id = if data.get("backend").map_or(true, |v| v == "gguf") && !filename.is_empty() {
+        let id = if data.get("backend").is_none_or(|v| v == "gguf") && !filename.is_empty() {
             crate::models::presets()
                 .iter()
                 .find(|p| p.filename == filename)
@@ -927,7 +934,7 @@ pub fn default_instructions(locale: Option<&str>) -> String {
     let Some(language) = parts
         .first()
         .filter(|s| (2..=8).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphabetic()))
-        .map(|s| caseless::default_case_fold_str(s))
+        .map(|s| s.to_ascii_lowercase())
     else {
         return "Continue in the language of the surrounding text.".into();
     };

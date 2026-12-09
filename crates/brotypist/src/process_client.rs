@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufReader, Read, Write};
 use std::num::NonZeroU64;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
@@ -412,6 +412,7 @@ impl WorkerClient {
             "type":"generate", "id":id, "config":provider_config(config), "prefix":prefix, "suffix":suffix,
             "instructions":options.instructions, "context":options.context, "personalization":options.personalization,
             "utility":options.utility, "anchor":options.anchor, "max_words":options.max_words, "alternatives":options.alternatives,
+            "grammar_check":options.grammar_check, "writing_review":options.writing_review,
         }))?;
         state.validation_release = None;
         state.validation_id = None;
@@ -587,11 +588,10 @@ impl WorkerClient {
         if !self.shared.stopped.load(Ordering::Acquire) {
             return false;
         }
-        if self.thread.as_ref().is_some_and(JoinHandle::is_finished) {
-            if let Some(thread) = self.thread.take() {
+        if self.thread.as_ref().is_some_and(JoinHandle::is_finished)
+            && let Some(thread) = self.thread.take() {
                 let _ = thread.join();
             }
-        }
         self.thread.is_none()
             && self
                 .shared
@@ -629,17 +629,14 @@ fn next_serial(serial: u64) -> Result<u64> {
         .context("Inference request identifiers exhausted")
 }
 fn expanded_model_path(path: &str) -> PathBuf {
-    if let Some(rest) = path.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-            return PathBuf::from(home).join(rest);
-        }
-    }
-    Path::new(path).to_owned()
+    crate::paths::expand_user(std::ffi::OsStr::new(path))
+        .unwrap_or_else(|_| PathBuf::from(path))
 }
 fn provider_config(config: &Config) -> Value {
-    json!({"backend":config.backend, "model_path":config.model_path, "endpoint":config.endpoint, "model":config.model, "acceleration":config.acceleration, "prompt_style":config.prompt_style, "max_tokens":config.max_tokens, "context_chars":config.context_chars})
+    json!({"backend":config.backend, "model_path":config.model_path, "endpoint":config.endpoint, "model":config.model, "acceleration":config.acceleration, "prompt_style":config.prompt_style, "max_tokens":config.max_tokens, "context_chars":config.context_chars, "idle_release_seconds":config.idle_release_seconds})
 }
 fn validate_options(options: &GenerationOptions) -> Result<()> {
+    options.validate_grammar_mode()?;
     for (value, limit) in [
         (&options.instructions, 26000),
         (&options.context, 8000),
@@ -747,6 +744,7 @@ impl Drop for OwnedChild {
     fn drop(&mut self) {
         if self.process.try_wait().ok().flatten().is_none() {
             let _ = self.process.kill();
+            let _ = self.process.wait();
         }
     }
 }
@@ -988,30 +986,30 @@ impl Supervisor {
         self.acknowledge_release();
     }
     fn acknowledge_release(&mut self) {
-        if self.process.is_none() && self.terminating.is_none() {
-            if let Some((generation, through)) = self.release_ack.take() {
+        if self.process.is_none() && self.terminating.is_none()
+            && let Some((generation, through)) = self.release_ack.take() {
                 let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
                 state.released_generation = state.released_generation.max(generation);
                 state.released_through = state.released_through.max(through);
                 state.notification_pending = true;
                 self.shared.changed.notify_all();
             }
-        }
     }
-    fn fail(&mut self, message: &'static str) {
+    fn fail(&mut self, message: &'static str, failed_id: Option<u64>) {
         self.active_failed = true;
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         state.state = "error";
         state.message = message;
-        if state.serial > 0
+        let id = failed_id.or_else(|| state.pending.is_none().then_some(state.serial));
+        if let Some(id) = id.filter(|id| *id > 0)
             && !self.shared.stopped.load(Ordering::Acquire)
-            && state.release_through.is_none()
-            && !self.shared.cancel.load(Ordering::Acquire)
-        {
-            let mut event = WorkerEvent::new("error", state.serial);
-            event.message = message.into();
-            push_event(&mut state, event);
-        }
+                && state.release_through.is_none()
+                && !self.shared.cancel.load(Ordering::Acquire)
+            {
+                let mut event = WorkerEvent::new("error", id);
+                event.message = message.into();
+                push_event(&mut state, event);
+            }
     }
     fn run(mut self) {
         loop {
@@ -1033,9 +1031,11 @@ impl Supervisor {
                 continue;
             }
             if self.step().is_err() {
+                let failed_id = self.active;
                 self.active_failed = true;
                 self.retire();
-                self.fail(START_ERROR);
+                self.fail(START_ERROR, failed_id);
+                self.active_failed = false;
             }
             self.shared.notify_consumer();
             let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1135,7 +1135,7 @@ impl Supervisor {
                 self.active == Some(state.serial)
             };
             if current {
-                self.fail(EXIT_ERROR);
+                self.fail(EXIT_ERROR, self.active);
             }
             self.retire();
         }

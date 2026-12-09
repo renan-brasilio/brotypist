@@ -192,6 +192,10 @@ fn run() -> Result<i32> {
         return brotypist::ui::macos::capture_layout(&PathBuf::from(&arguments[1]));
     }
     #[cfg(target_os = "macos")]
+    if arguments == ["--writing-review-overlay"] {
+        return brotypist::ui::macos::writing_review_smoke();
+    }
+    #[cfg(target_os = "macos")]
     if arguments.len() == 2 && arguments[0] == "--owned-choices" {
         return brotypist::ui::macos::owned_choices(&PathBuf::from(&arguments[1]));
     }

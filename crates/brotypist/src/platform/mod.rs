@@ -84,6 +84,7 @@ pub struct NativeHostUncertain {
     pub accepted_at: Instant,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum NativeHostEvent {
     Applied(NativeHostEdit),
     Indeterminate(NativeHostUncertain),
@@ -132,6 +133,7 @@ pub enum Permission {
 
 /// Delivered input is not an applied host edit. Indeterminate edits must never be retried automatically.
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum EditOutcome {
     Applied(Snapshot),
     Dispatched,
@@ -219,6 +221,26 @@ pub trait NativeBridge {
         start: usize,
         length: usize,
     ) -> Result<Option<Rect>>;
+    fn writing_review_replacement_supported(&self, snapshot: &Snapshot) -> bool {
+        snapshot.can_replace && self.atomic_replacement_supported()
+    }
+    fn replace_writing_review_range(
+        &mut self,
+        snapshot: &Snapshot,
+        start: usize,
+        length: usize,
+        text: &str,
+    ) -> Result<EditOutcome> {
+        self.replace_range(snapshot, start, length, text)
+    }
+    fn writing_review_rect(
+        &mut self,
+        snapshot: &Snapshot,
+        start: usize,
+        length: usize,
+    ) -> Result<Option<Rect>> {
+        self.range_rect(snapshot, start, length)
+    }
     fn focused_context(
         &mut self,
         snapshot: &Snapshot,

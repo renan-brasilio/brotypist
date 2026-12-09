@@ -300,11 +300,10 @@ pub fn distance(left: &str, right: &str) -> usize {
 }
 fn match_case(original: &str, suggestion: &str) -> String {
     let mut chars = suggestion.chars();
-    if let Some(first) = chars.next() {
-        if original.chars().next().is_some_and(char::is_uppercase) && first.is_lowercase() {
+    if let Some(first) = chars.next()
+        && original.chars().next().is_some_and(char::is_uppercase) && first.is_lowercase() {
             return first.to_uppercase().chain(chars).collect();
         }
-    }
     suggestion.into()
 }
 fn base(tag: &str) -> String {
@@ -392,13 +391,11 @@ pub fn plan_languages(
     }
     let mut languages = Vec::new();
     for (p, tag) in ranked {
-        if p >= HYPOTHESIS_FLOOR {
-            if let Some(variant) = variants.get(&base(tag)) {
-                if !languages.contains(variant) {
+        if p >= HYPOTHESIS_FLOOR
+            && let Some(variant) = variants.get(&base(tag))
+                && !languages.contains(variant) {
                     languages.push(variant.clone());
                 }
-            }
-        }
     }
     for tag in preferred {
         if available.contains(tag) && !languages.contains(tag) {
@@ -578,8 +575,8 @@ impl Evaluator {
             cached.value.clone()
         } else {
             let verdict = self.verdict(&checked, &spans, &key)?;
-            if self.verdicts.len() >= VERDICT_CACHE {
-                if let Some(oldest) = self
+            if self.verdicts.len() >= VERDICT_CACHE
+                && let Some(oldest) = self
                     .verdicts
                     .iter()
                     .min_by_key(|(_, entry)| entry.used)
@@ -587,7 +584,6 @@ impl Evaluator {
                 {
                     self.verdicts.remove(&oldest);
                 }
-            }
             self.verdicts.insert(
                 key,
                 CachedVerdict {
@@ -651,9 +647,7 @@ impl Evaluator {
             .last()
             .copied()
             .ok_or_else(|| anyhow!("missing native spelling range"))?;
-        let stop = location
-            .checked_add(length)
-            .unwrap_or(usize::MAX)
+        let stop = location.saturating_add(length)
             .min(units);
         let location = location.min(units);
         if stop <= location {
@@ -984,11 +978,10 @@ fn run(shared: Arc<Shared>, backend: BackendOwner, wake: Option<Wake>) {
             }
             publish
         };
-        if publish {
-            if let Some(wake) = &wake {
+        if publish
+            && let Some(wake) = &wake {
                 let _ = catch_unwind(AssertUnwindSafe(|| wake()));
             }
-        }
     }
     // Failed cleanup remains owned by this live worker. Another close call
     // requests a retry; merely timing out never detaches/restarts the backend.

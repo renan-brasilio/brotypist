@@ -11,6 +11,7 @@
 #ifdef __APPLE__
 #import <Foundation/Foundation.h>
 #import <NaturalLanguage/NaturalLanguage.h>
+#import <dispatch/dispatch.h>
 #endif
 
 struct bt_llama {
@@ -18,9 +19,10 @@ struct bt_llama {
     struct llama_context *context;
     struct llama_sampler *sampler;
     const struct llama_vocab *vocab;
+    llama_token_data *candidates;
+    int32_t candidates_cap;
     struct llama_batch batch;
     int batch_initialized;
-    int backend_initialized;
     int gpu_layers;
     int cache_window;
 #ifdef BROTYPIST_NATIVE_SMOKE
@@ -39,17 +41,25 @@ void bt_llama_close(struct bt_llama *p) {
     if (p->batch_initialized) llama_batch_free(p->batch);
     if (p->context) llama_free(p->context);
     if (p->model) llama_model_free(p->model);
-    if (p->backend_initialized) llama_backend_free();
+    free(p->candidates);
     free(p);
 }
 static void quiet_log(enum ggml_log_level level, const char *text, void *user) {
     (void)level; (void)text; (void)user;
 }
+/* llama_backend_init/log config are process-global: the Rust owner calls this
+ * exactly once (std::sync::Once) before any bt_llama_open*. Per-instance init
+ * or free would race and leave sibling contexts on a freed backend. */
+void bt_llama_backend_init_once(void) {
+    llama_log_set(quiet_log, NULL);
+    llama_backend_init();
+}
+void bt_llama_set_abort(struct bt_llama *p, ggml_abort_callback cb, void *user) {
+    if (p && p->context) llama_set_abort_callback(p->context, cb, user);
+}
 static struct bt_llama *bt_llama_open_policy(const char *path, int auto_gpu, int threads, int full_swa, int flash, char *error, size_t cap) {
     struct bt_llama *p = calloc(1, sizeof(*p));
     if (!p) { snprintf(error, cap, "Native model owner allocation failed."); return NULL; }
-    llama_log_set(quiet_log, NULL);
-    llama_backend_init(); p->backend_initialized = 1;
     p->gpu_layers = auto_gpu && llama_supports_gpu_offload() ? -1 : 0;
     struct llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = p->gpu_layers;
@@ -60,6 +70,11 @@ static struct bt_llama *bt_llama_open_policy(const char *path, int auto_gpu, int
     }
     p->vocab = llama_model_get_vocab(p->model);
     if (!p->vocab) { snprintf(error, cap, "The GGUF model has no vocabulary."); goto fail; }
+    const int32_t n_vocab = llama_vocab_n_tokens(p->vocab);
+    if (n_vocab <= 0) { snprintf(error, cap, "The GGUF model vocabulary is empty."); goto fail; }
+    p->candidates = calloc((size_t)n_vocab, sizeof(*p->candidates));
+    if (!p->candidates) { snprintf(error, cap, "Native sampling buffer allocation failed."); goto fail; }
+    p->candidates_cap = n_vocab;
     struct llama_context_params cp = llama_context_default_params();
     cp.n_ctx = 4096; cp.n_batch = 64; cp.n_ubatch = 32;
     cp.swa_full = full_swa != 0;
@@ -74,6 +89,11 @@ static struct bt_llama *bt_llama_open_policy(const char *path, int auto_gpu, int
     p->batch = llama_batch_init(64, 0, 1); p->batch_initialized = 1;
     if (!p->batch.token || !p->batch.pos || !p->batch.n_seq_id || !p->batch.seq_id || !p->batch.logits) {
         snprintf(error, cap, "Native inference batch allocation failed."); goto fail;
+    }
+    for (int32_t i = 0; i < 64; ++i) {
+        if (!p->batch.seq_id[i]) {
+            snprintf(error, cap, "Native inference batch allocation failed."); goto fail;
+        }
     }
     return p;
 fail:
@@ -110,7 +130,7 @@ size_t bt_llama_diagnostic_state_restore(struct bt_llama *p, const uint8_t *data
     return llama_state_set_data(p->context, data, size);
 }
 int bt_llama_diagnostic_bias(struct bt_llama *p, const int32_t *tokens, const float *bias, int32_t count) {
-    if (count < 0 || count > 64) return -1;
+    if (!p || !p->vocab || count < 0 || count > 64 || (count > 0 && (!tokens || !bias))) return -1;
     for (int32_t i = 0; i < count; ++i) {
         if (tokens[i] < 0 || tokens[i] >= llama_vocab_n_tokens(p->vocab) ||
             !isfinite(bias[i]) || fabsf(bias[i]) > 2.0f) return -1;
@@ -125,19 +145,23 @@ int bt_llama_diagnostic_bias(struct bt_llama *p, const int32_t *tokens, const fl
     return 0;
 }
 #endif
-int bt_llama_context_size(const struct bt_llama *p) { return (int)llama_n_ctx(p->context); }
-int bt_llama_gpu_layers(const struct bt_llama *p) { return p->gpu_layers; }
+int bt_llama_context_size(const struct bt_llama *p) { return p && p->context ? (int)llama_n_ctx(p->context) : -1; }
+int bt_llama_gpu_layers(const struct bt_llama *p) { return p ? p->gpu_layers : -1; }
 int bt_llama_meta(const struct bt_llama *p, const char *key, char *buf, size_t cap) {
+    if (!p || !p->model || !key || !buf || cap == 0) return -1;
     return llama_model_meta_val_str(p->model, key, buf, cap);
 }
 int bt_llama_tokenize(const struct bt_llama *p, const char *text, int32_t length, int32_t *tokens, int32_t cap, int add_bos, int special) {
+    if (!p || !p->vocab || !text || !tokens || cap < 0) return -1;
     return llama_tokenize(p->vocab, text, length, tokens, cap, add_bos != 0, special != 0);
 }
 int bt_llama_piece(const struct bt_llama *p, int32_t token, char *bytes, int32_t cap) {
+    if (!p || !p->vocab || !bytes || cap <= 0) return -1;
     return llama_token_to_piece(p->vocab, token, bytes, cap, 0, true);
 }
-int bt_llama_is_eog(const struct bt_llama *p, int32_t token) { return llama_vocab_is_eog(p->vocab, token); }
+int bt_llama_is_eog(const struct bt_llama *p, int32_t token) { return p && p->vocab ? llama_vocab_is_eog(p->vocab, token) : 0; }
 int bt_llama_trim(struct bt_llama *p, int32_t from) {
+    if (!p || !p->context) return 0;
     llama_memory_t memory = llama_get_memory(p->context);
     if (!llama_memory_seq_rm(memory, 0, from, -1)) return 0;
     /* Suffix removal cannot restore evicted SWA cells. This owner only appends
@@ -154,11 +178,13 @@ int bt_llama_trim(struct bt_llama *p, int32_t from) {
     return minimum >= 0 && maximum >= from - 1 && minimum <= required;
 }
 void bt_llama_reset(struct bt_llama *p) {
+    if (!p || !p->context) return;
     llama_synchronize(p->context);
     llama_memory_clear(llama_get_memory(p->context), true);
 }
 int bt_llama_decode(struct bt_llama *p, const int32_t *tokens, int32_t count, int32_t start_pos) {
-    if (count < 1 || count > 64 || start_pos < 0 || start_pos + count > (int32_t)llama_n_ctx(p->context)) return -100;
+    if (!p || !p->context || !tokens || count < 1 || count > 64 || start_pos < 0 ||
+        start_pos > (int32_t)llama_n_ctx(p->context) - count) return -100;
     struct llama_batch batch = p->batch;
     batch.n_tokens = count;
     for (int32_t i = 0; i < count; ++i) {
@@ -189,6 +215,7 @@ static int add_sampler(struct bt_llama *p, struct llama_sampler *sampler) {
 }
 int bt_llama_sampler(struct bt_llama *p, int top_k, float top_p, float min_p, float temperature,
                      float repeat_penalty, uint32_t seed, const char *grammar) {
+    if (!p || !p->vocab) return -1;
     bt_llama_sampler_close(p);
     p->sampler = llama_sampler_chain_init(llama_sampler_chain_default_params());
     if (!p->sampler) return -1;
@@ -221,9 +248,38 @@ int bt_llama_sampler(struct bt_llama *p, int top_k, float top_p, float min_p, fl
 fail:
     bt_llama_sampler_close(p); return -1;
 }
+static int bt_candidates_dead_end(llama_token_data_array *cur_p) {
+    if (!cur_p || cur_p->size == 0 || !cur_p->data) return 1;
+    for (size_t i = 0; i < cur_p->size; ++i) {
+        if (isfinite(cur_p->data[i].logit)) return 0;
+    }
+    return 1;
+}
 int32_t bt_llama_sample(struct bt_llama *p) {
-    /* llama_sampler_sample accepts its own selected output token exactly once. */
-    return llama_sampler_sample(p->sampler, p->context, -1);
+    /* llama_sampler_sample accepts its own selected output token exactly once.
+     * Reproduce it step-by-step so a grammar that masks every candidate to
+     * -INFINITY/NaN returns -1 instead of aborting inside C++ dist/accept. */
+    if (!p || !p->sampler || !p->context || !p->vocab || !p->candidates || p->candidates_cap <= 0) return -1;
+    const float *logits = llama_get_logits_ith(p->context, -1);
+    if (!logits) return -1;
+    for (int32_t i = 0; i < p->candidates_cap; ++i) {
+        p->candidates[i].id = i;
+        p->candidates[i].logit = logits[i];
+        p->candidates[i].p = 0.0f;
+    }
+    llama_token_data_array cur_p = { p->candidates, (size_t)p->candidates_cap, -1, false };
+    const int32_t n_samplers = llama_sampler_chain_n(p->sampler);
+    for (int32_t i = 0; i < n_samplers; ++i) {
+        struct llama_sampler *sampler = llama_sampler_chain_get(p->sampler, i);
+        if (!sampler) return -1;
+        llama_sampler_apply(sampler, &cur_p);
+        if (bt_candidates_dead_end(&cur_p)) return -1;
+    }
+    if (cur_p.selected < 0 || (size_t)cur_p.selected >= cur_p.size || cur_p.size > (size_t)p->candidates_cap) return -1;
+    const llama_token token = cur_p.data[cur_p.selected].id;
+    if (token < 0 || token >= p->candidates_cap || !isfinite(cur_p.data[cur_p.selected].logit)) return -1;
+    llama_sampler_accept(p->sampler, token);
+    return token;
 }
 
 /* Optional macOS evidence; a fresh recognizer belongs only to this call. */
@@ -247,8 +303,13 @@ int bt_draft_language_name(const char *text, size_t length, char *out, size_t ca
             }
             int result = 0;
             if (tag && first >= 0.90 && first - second >= 0.80 && ![tag isEqualToString:@"und"]) {
-                NSRegularExpression *pattern = [NSRegularExpression regularExpressionWithPattern:@"^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$" options:0 error:NULL];
-                if ([pattern numberOfMatchesInString:tag options:0 range:NSMakeRange(0, [tag length])] == 1) {
+                static NSRegularExpression *pattern = nil;
+                static dispatch_once_t once;
+                dispatch_once(&once, ^{
+                    /* -fno-objc-arc: the singleton must outlive every call. */
+                    pattern = [[NSRegularExpression regularExpressionWithPattern:@"^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$" options:0 error:NULL] retain];
+                });
+                if (pattern && [pattern numberOfMatchesInString:tag options:0 range:NSMakeRange(0, [tag length])] == 1) {
                     NSLocale *english = [[[NSLocale alloc] initWithLocaleIdentifier:@"en"] autorelease];
                     NSString *name = [english displayNameForKey:NSLocaleLanguageCode value:tag];
                     const char *bytes = [name UTF8String];

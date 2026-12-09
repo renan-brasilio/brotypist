@@ -130,6 +130,7 @@ pub fn draft_language(prefix: &str) -> Option<String> {
 /// Keep cursor metadata and passive replay data before the full contiguous
 /// authored ASSISTANT prefill. Native grammar replays the exact ending before
 /// generation; server prompting leaves replay empty.
+#[allow(clippy::too_many_arguments)]
 pub fn writing_prompt_spans(
     prefix: &str,
     suffix: &str,
@@ -422,15 +423,13 @@ impl ShortWriting {
         let mut sentence = None;
         let mut chars = self.raw.char_indices().peekable();
         while let Some((index, c)) = chars.next() {
-            if matches!(c, '。' | '！' | '？')
+            if (matches!(c, '。' | '！' | '？')
                 || (matches!(c, '.' | '!' | '?')
-                    && chars.peek().is_some_and(|(_, next)| is_space(*next)))
-            {
-                if self.raw[..index].chars().any(is_alphanumeric) {
+                    && chars.peek().is_some_and(|(_, next)| is_space(*next))))
+                && self.raw[..index].chars().any(is_alphanumeric) {
                     sentence = Some(index + c.len_utf8());
                     break;
                 }
-            }
         }
         if sentence.is_none()
             && terminal

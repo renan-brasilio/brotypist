@@ -547,7 +547,7 @@ mod tests {
         for key in value.as_object().unwrap().keys() {
             assert!(
                 FIELDS.iter().any(|f| f.key == key)
-                    || ["shortcuts", "app_rules"].contains(&key.as_str()),
+                    || ["shortcuts", "app_rules", "writing_review"].contains(&key.as_str()),
                 "{key}"
             );
         }

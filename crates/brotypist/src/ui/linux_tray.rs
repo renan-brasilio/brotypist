@@ -122,11 +122,11 @@ impl Item {
     }
     #[zbus(property)]
     fn title(&self) -> String {
-        self.state.lock().unwrap().title.clone()
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).title.clone()
     }
     #[zbus(property)]
     fn status(&self) -> String {
-        self.state.lock().unwrap().status.clone()
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).status.clone()
     }
     #[zbus(property)]
     fn window_id(&self) -> i32 {
@@ -138,7 +138,7 @@ impl Item {
     }
     #[zbus(property)]
     fn icon_pixmap(&self) -> Vec<(i32, i32, Vec<u8>)> {
-        self.state.lock().unwrap().icons.clone()
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).icons.clone()
     }
     #[zbus(property)]
     fn overlay_icon_name(&self) -> &str {
@@ -154,7 +154,7 @@ impl Item {
     }
     #[zbus(property)]
     fn tool_tip(&self) -> (String, Vec<(i32, i32, Vec<u8>)>, String, String) {
-        let s = self.state.lock().unwrap();
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         (
             "com.inklow.Inklow".into(),
             s.icons.clone(),
@@ -210,7 +210,7 @@ impl Menu {
                 "Invalid recursion depth".into(),
             ));
         }
-        let s = self.state.lock().unwrap();
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let value = if parent_id == 0 {
             let children = if recursion_depth == 0 {
                 Vec::new()
@@ -248,7 +248,7 @@ impl Menu {
         ids: Vec<i32>,
         property_names: Vec<String>,
     ) -> Vec<(i32, Props)> {
-        let s = self.state.lock().unwrap();
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if ids.is_empty() {
             let mut result = vec![(0, filtered(root_props(), &property_names))];
             collect_properties(&s.rows, &property_names, &mut result);
@@ -266,7 +266,7 @@ impl Menu {
         }
     }
     fn get_property(&self, id: i32, name: &str) -> zbus::fdo::Result<OwnedValue> {
-        let s = self.state.lock().unwrap();
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let value = if id == 0 {
             root_props().remove(name)
         } else {
@@ -289,7 +289,7 @@ impl Menu {
             return;
         }
         let action = {
-            let s = self.state.lock().unwrap();
+            let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             find(&s.rows, id)
                 .filter(|r| r.enabled && !r.action.is_empty())
                 .map(|r| (r.action.clone(), s.menu_intent.clone()))
@@ -309,7 +309,7 @@ impl Menu {
     fn event_group(&self, events: Vec<(i32, String, OwnedValue, u32)>) -> Vec<i32> {
         let mut errors = Vec::new();
         for (id, event, data, time) in events {
-            let valid = id == 0 || find(&self.state.lock().unwrap().rows, id).is_some();
+            let valid = id == 0 || find(&self.state.lock().unwrap_or_else(|e| e.into_inner()).rows, id).is_some();
             if valid {
                 self.event(id, &event, data, time);
             } else {
@@ -319,7 +319,7 @@ impl Menu {
         errors
     }
     fn about_to_show(&self, id: i32) -> zbus::fdo::Result<bool> {
-        if id != 0 && find(&self.state.lock().unwrap().rows, id).is_none() {
+        if id != 0 && find(&self.state.lock().unwrap_or_else(|e| e.into_inner()).rows, id).is_none() {
             return Err(zbus::fdo::Error::InvalidArgs("Unknown menu item".into()));
         }
         self.open();
@@ -327,7 +327,7 @@ impl Menu {
     }
     fn about_to_show_group(&self, ids: Vec<i32>) -> (Vec<i32>, Vec<i32>) {
         let errors = {
-            let s = self.state.lock().unwrap();
+            let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             ids.iter()
                 .copied()
                 .filter(|id| *id != 0 && find(&s.rows, *id).is_none())
@@ -341,7 +341,7 @@ impl Menu {
 }
 impl Menu {
     fn open(&self) {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !s.tracking {
             s.menu_intent = (s.app.clone(), s.domain.clone());
             s.tracking = true;
@@ -350,7 +350,7 @@ impl Menu {
         let _ = self.sender.send(UiAction::Native("menu_open".into()));
     }
     fn close(&self) {
-        self.state.lock().unwrap().tracking = false;
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).tracking = false;
         let _ = self.sender.send(UiAction::Native("menu_closed".into()));
     }
 }
@@ -554,10 +554,10 @@ impl Tray {
                             let _ = initialized.try_send(());
                             if !host {
                                 registered_owner.clear();
-                                shared.lock().unwrap().tracking = false;
+                                shared.lock().unwrap_or_else(|e| e.into_inner()).tracking = false;
                                 let _ = sender.send(UiAction::Native("menu_closed".into()));
                             }
-                            let current = shared.lock().unwrap().revision;
+                            let current = shared.lock().unwrap_or_else(|e| e.into_inner()).revision;
                             if revision != current {
                                 revision = current;
                                 let _ = connection.emit_signal(
@@ -621,7 +621,7 @@ impl Tray {
         self.thread.as_ref().is_none_or(JoinHandle::is_finished)
     }
     pub fn update(&self, status: &Value, config: &Config) {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let title = format!("BroTypist — {}", text(status, "state"));
         let detail = format!(
             "{}\n{}\n{}\nModel: {}\nApp predictions: {} · Context: {}",
@@ -736,7 +736,7 @@ mod menu_lifecycle_tests {
             sender: tx,
         };
         menu.open();
-        state.lock().unwrap().app = "fixture.changed".into();
+        state.lock().unwrap_or_else(|e| e.into_inner()).app = "fixture.changed".into();
         menu.open();
         let id = state
             .lock()
@@ -747,7 +747,7 @@ mod menu_lifecycle_tests {
             .unwrap()
             .id;
         menu.event(id, "clicked", OwnedValue::from(false), 0);
-        assert!(!state.lock().unwrap().tracking);
+        assert!(!state.lock().unwrap_or_else(|e| e.into_inner()).tracking);
         assert!(rx.try_iter().any(
             |a| matches!(a,UiAction::Command(Command::ToggleApp{app,..})if app=="fixture.original")
         ));
@@ -765,6 +765,6 @@ mod menu_lifecycle_tests {
             rx.try_iter()
                 .any(|a| matches!(a,UiAction::Native(id)if id=="quit"))
         );
-        assert!(!state.lock().unwrap().tracking);
+        assert!(!state.lock().unwrap_or_else(|e| e.into_inner()).tracking);
     }
 }

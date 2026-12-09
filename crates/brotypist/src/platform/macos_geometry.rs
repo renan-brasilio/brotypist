@@ -550,7 +550,8 @@ fn caret<B: Backend>(
                 length: c.len_utf16(),
             },
         )
-    } else if let Some(c) = previous.filter(|c| !matches!(c, '\r' | '\n')) {
+    } else {
+        let c = previous.filter(|c| !matches!(c, '\r' | '\n'))?;
         bounds(
             backend,
             field,
@@ -560,8 +561,6 @@ fn caret<B: Backend>(
                 length: c.len_utf16(),
             },
         )
-    } else {
-        return None;
     };
     if let Some(glyph) = glyph {
         rect = caret_glyph_row(rect, glyph);
@@ -674,6 +673,7 @@ fn font_candidate<B: Backend>(
     let font = backend.font(name, size)?;
     (backend.font_name(&font) == name).then_some((font, false, 0.0))
 }
+#[allow(clippy::too_many_arguments)]
 fn calibrate<B: Backend>(
     backend: &B,
     font: &B::Font,
@@ -889,6 +889,7 @@ fn native_gap_anchor<B: Backend>(
     Some(anchor)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn inline<B: Backend>(
     backend: &B,
     field: &B::Node,
@@ -917,6 +918,7 @@ fn inline<B: Backend>(
     )
     .unwrap_or((None, None))
 }
+#[allow(clippy::too_many_arguments)]
 fn inline_checked<B: Backend>(
     backend: &B,
     field: &B::Node,
@@ -1076,7 +1078,7 @@ fn inline_checked<B: Backend>(
             },
         )?;
         let end = run.location.checked_add(run.length)?;
-        if run.location > caret_offset - 1 || end <= caret_offset - 1 || end > expected_units {
+        if run.location > caret_offset - 1 || end < caret_offset || end > expected_units {
             return None;
         }
         expected_index.utf16_to_scalar(Utf16Offset(run.location))?;
@@ -1434,8 +1436,8 @@ impl<K: PartialEq, N: Clone + PartialEq> FrameReads<K, N> {
             self.revoke();
             return None;
         }
-        if self.enabled {
-            if let Some((_, rect)) = self.entries.iter().flatten().find(|(old, _)| old == node) {
+        if self.enabled
+            && let Some((_, rect)) = self.entries.iter().flatten().find(|(old, _)| old == node) {
                 let rect = *rect;
                 if !still_valid() {
                     self.revoke();
@@ -1444,7 +1446,6 @@ impl<K: PartialEq, N: Clone + PartialEq> FrameReads<K, N> {
                 self.counts.hits += 1;
                 return Some(rect);
             }
-        }
         let result = read();
         if !still_valid() {
             self.revoke();
@@ -1455,11 +1456,10 @@ impl<K: PartialEq, N: Clone + PartialEq> FrameReads<K, N> {
             self.counts.failures += 1;
             return None;
         };
-        if self.enabled {
-            if let Some(slot) = self.entries.iter_mut().find(|slot| slot.is_none()) {
+        if self.enabled
+            && let Some(slot) = self.entries.iter_mut().find(|slot| slot.is_none()) {
                 *slot = Some((node.clone(), rect));
             }
-        }
         Some(rect)
     }
 }
@@ -1713,6 +1713,7 @@ pub(super) struct CaptureGeometry {
     pub counts: FrameReadCounts,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn capture_geometry(
     scope: CaptureReadScope<'_>,
     secure: &str,

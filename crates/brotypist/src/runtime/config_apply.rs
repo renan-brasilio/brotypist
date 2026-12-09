@@ -78,6 +78,9 @@ enum Phase {
     },
 }
 impl Operation {
+    pub(super) fn cancel_on_drop(&self) {
+        self.cancel.set();
+    }
     fn finish(&mut self, receipt: ConfigApplyReceipt) {
         if let Some(reply) = self.reply.take() {
             let _ = reply.try_send(receipt);
@@ -131,7 +134,11 @@ impl Controller {
         prompt_style: String,
         model_id: Option<String>,
     ) -> Result<PendingConfigApply> {
-        let baseline = self.config();
+        let mut engine = self
+            .engine
+            .try_borrow_mut()
+            .map_err(|_| anyhow!("Controller is busy."))?;
+        let baseline = engine.config.clone();
         let mut candidate = baseline.clone();
         candidate.backend = "gguf".into();
         candidate.model_path = path;
@@ -147,14 +154,11 @@ impl Controller {
                 })
                 .map_or_else(String::new, |p| p.id.clone())
         });
-        self.engine
-            .try_borrow_mut()
-            .map_err(|_| anyhow!("Controller is busy."))?
-            .begin_config_apply(
-                SettingsDraft::from_configs(&baseline, &candidate)?,
-                true,
-                true,
-            )
+        engine.begin_config_apply(
+            SettingsDraft::from_configs(&baseline, &candidate)?,
+            true,
+            true,
+        )
     }
     pub fn cancel_config_apply(&self, id: ConfigOperationId) -> Result<()> {
         let mut engine = self
@@ -271,6 +275,9 @@ impl Engine {
                 return Ok(pending);
             }
         };
+        if self.config_apply.is_some() {
+            self.retire_config_apply(ConfigApplyReceipt::Superseded);
+        }
         self.config_retiring = None;
         self.config_release_failed = false;
         self.config_apply = Some(Operation {
@@ -317,6 +324,25 @@ impl Engine {
                 let _ = self.config_integrity_cleanup.swap_remove(index).join();
             } else {
                 index += 1;
+            }
+        }
+        if self.config_release_failed
+            && !self.stopping
+            && self.config_apply.is_none()
+            && self
+                .config_release_retry_after
+                .is_none_or(|at| self.now() >= at)
+        {
+            match self.worker.release() {
+                Ok(ticket) => {
+                    self.config_release_failed = false;
+                    self.config_release_retry_after = None;
+                    self.config_retiring = Some(ticket);
+                }
+                Err(_) => {
+                    self.config_release_retry_after =
+                        Some(self.now() + Duration::from_secs(2));
+                }
             }
         }
         if self

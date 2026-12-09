@@ -136,15 +136,14 @@ fn saved_rows(report: &Value) -> Result<Vec<Rows>> {
     }
     // v3 and v4 top-level cases are authored input metadata, not additional
     // output rows, when either path has session cases. Keep the old flat fallback.
-    if rows.is_empty() {
-        if let Some(cases) = report.get("cases") {
+    if rows.is_empty()
+        && let Some(cases) = report.get("cases") {
             let cases = cases.as_array().context("Saved cases must be an array")?;
             for (index, case) in cases.iter().enumerate() {
                 ensure!(case.is_object(), "Saved case must be an object");
                 rows.push(Rows::Flat(index));
             }
         }
-    }
     Ok(rows)
 }
 

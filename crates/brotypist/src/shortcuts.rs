@@ -84,7 +84,7 @@ pub fn parse_shortcut(value: &str) -> Result<Chord> {
         modifiers: MODIFIERS
             .iter()
             .zip(seen)
-            .filter_map(|(&m, present)| present.then(|| m.to_owned()))
+            .filter(|&(&_m, present)| present).map(|(&m, _present)| m.to_owned())
             .collect(),
     })
 }

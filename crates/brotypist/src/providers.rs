@@ -15,7 +15,6 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     io::{BufRead, BufReader, Read, Take},
-    path::PathBuf,
     sync::{
         LazyLock,
         atomic::{AtomicBool, Ordering},
@@ -67,6 +66,8 @@ pub struct GenerationOptions {
     pub context: String,
     pub personalization: String,
     pub utility: String,
+    pub grammar_check: bool,
+    pub writing_review: bool,
     pub anchor: String,
     /// Positive values request a whitespace word cap. Zero is reserved for
     /// direct CLI continuation (uncapped words, never uncapped output bytes).
@@ -80,10 +81,38 @@ impl Default for GenerationOptions {
             context: String::new(),
             personalization: String::new(),
             utility: String::new(),
+            grammar_check: false,
+            writing_review: false,
             anchor: String::new(),
             max_words: 8,
             alternatives: false,
         }
+    }
+}
+impl GenerationOptions {
+    fn token_budget(&self, config: &Config) -> usize {
+        if self.grammar_check {
+            crate::grammar::GENERATION_TOKENS
+        } else {
+            config.max_tokens as usize
+        }
+    }
+
+    pub(crate) fn validate_grammar_mode(&self) -> Result<()> {
+        ensure!(
+            !self.writing_review || self.grammar_check,
+            "Invalid writing review mode."
+        );
+        ensure!(
+            !self.grammar_check
+                || (!self.utility.is_empty()
+                    && !self.alternatives
+                    && self.instructions.is_empty()
+                    && self.context.is_empty()
+                    && self.personalization.is_empty()),
+            "Invalid grammar request options."
+        );
+        Ok(())
     }
 }
 
@@ -276,10 +305,13 @@ struct OutputStream<'a> {
     short: Option<ShortWriting>,
     max_words: u32,
     raw: String,
+    raw_chars: usize,
     shown: String,
     prefix: &'a str,
     suffix: &'a str,
     utility: bool,
+    grammar_check: bool,
+    writing_review: bool,
     frontier: PublicationFrontier,
 }
 impl<'a> OutputStream<'a> {
@@ -295,10 +327,13 @@ impl<'a> OutputStream<'a> {
                 options.max_words
             },
             raw: String::new(),
+            raw_chars: 0,
             shown: String::new(),
             prefix,
             suffix,
             utility: !options.utility.is_empty(),
+            grammar_check: options.grammar_check,
+            writing_review: options.writing_review,
             frontier: PublicationFrontier::Words,
         }
     }
@@ -311,6 +346,15 @@ impl<'a> OutputStream<'a> {
     ) -> Result<bool> {
         if self.frontier != PublicationFrontier::Words || cancel.load(Ordering::Acquire) {
             return Ok(false);
+        }
+        if self.grammar_check {
+            self.raw.push_str(delta);
+            self.raw_chars += delta.chars().count();
+            ensure!(
+                self.raw_chars <= crate::grammar::MAX_RESPONSE_CHARS,
+                "Grammar response exceeds the response limit."
+            );
+            return Ok(reason.is_none());
         }
         let shaped;
         let delta = if let Some(short) = &mut self.short {
@@ -374,7 +418,13 @@ impl<'a> OutputStream<'a> {
         cancel: &AtomicBool,
         emit: &mut dyn FnMut(&str) -> Result<()>,
     ) -> Result<()> {
-        if !self.utility && !cancel.load(Ordering::Acquire) {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if self.grammar_check {
+            crate::grammar::has_proposal(&self.raw, self.writing_review)?;
+            emit(&self.raw)?;
+        } else if !self.utility {
             emit(&clean_completion(
                 &self.raw,
                 self.prefix,
@@ -392,12 +442,17 @@ fn server_prompt(
     suffix: &str,
     options: &GenerationOptions,
 ) -> Result<String> {
+    let framing = if config.model.to_ascii_lowercase().contains("qwen3") {
+        "qwen3"
+    } else {
+        "qwen2"
+    };
     if !options.utility.is_empty() {
         return writing::utility_writing_prompt(
             &options.utility,
             &options.instructions,
             &options.context,
-            "qwen2",
+            framing,
             &options.personalization,
         );
     }
@@ -407,7 +462,7 @@ fn server_prompt(
             suffix,
             &options.instructions,
             &options.context,
-            "qwen2",
+            framing,
             &options.personalization,
         );
     }
@@ -576,12 +631,11 @@ impl FramingCache {
                 });
             }
             if special {
-                if let Some((cached_bos, framed)) = self.tokens.get(&text) {
-                    if *cached_bos == bos {
+                if let Some((cached_bos, framed)) = self.tokens.get(&text)
+                    && *cached_bos == bos {
                         tokens.extend_from_slice(framed);
                         continue;
                     }
-                }
                 let framed = model.tokenize(&text, bos, true)?;
                 if self.tokens.len() >= 32 {
                     self.tokens.clear();
@@ -726,6 +780,7 @@ fn native_prompt_tokens<'a>(
     Ok((tokens, replay_tokens, replay))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prompt_tokens_with_replay(
     model: &dyn Tokenizer,
     config: &Config,
@@ -746,7 +801,8 @@ fn prompt_tokens_with_replay(
     } else {
         None
     };
-    let reserved = (config.max_tokens as usize)
+    let reserved = options
+        .token_budget(config)
         .checked_add(replay_tokens)
         .and_then(|tokens| tokens.checked_add(8))
         .context("Native token budget overflow.")?;
@@ -917,11 +973,9 @@ pub fn healing_tail(prefix: &str) -> String {
         .rev()
         .find(|(_, c)| !is_mark(*c))
         .or_else(|| tail.char_indices().next())
-    {
-        if east_asian_wide(c) {
+        && east_asian_wide(c) {
             tail = &tail[base..];
         }
-    }
     if tail.chars().count() > 64
         || tail
             .chars()
@@ -953,19 +1007,20 @@ fn following_choice(prefix: &str, word: &str, following: &str) -> String {
         format!("{word}{following}")
     }
 }
+type SampleFn<'a> = &'a mut dyn FnMut(
+    &str,
+    &str,
+    &GenerationOptions,
+    bool,
+    &mut dyn FnMut(&str) -> Result<()>,
+) -> Result<()>;
 fn collect_sample(
     prefix: &str,
     suffix: &str,
     options: &GenerationOptions,
     diverse: bool,
     cancel: &AtomicBool,
-    sample: &mut dyn FnMut(
-        &str,
-        &str,
-        &GenerationOptions,
-        bool,
-        &mut dyn FnMut(&str) -> Result<()>,
-    ) -> Result<()>,
+    sample: SampleFn<'_>,
 ) -> Result<Option<String>> {
     let mut text = String::new();
     sample(prefix, suffix, options, diverse, &mut |value| {
@@ -981,13 +1036,7 @@ fn alternatives(
     options: &GenerationOptions,
     cancel: &AtomicBool,
     emit: &mut dyn FnMut(&str) -> Result<()>,
-    sample: &mut dyn FnMut(
-        &str,
-        &str,
-        &GenerationOptions,
-        bool,
-        &mut dyn FnMut(&str) -> Result<()>,
-    ) -> Result<()>,
+    sample: SampleFn<'_>,
 ) -> Result<()> {
     let mut ordinary = options.clone();
     ordinary.alternatives = false;
@@ -1001,11 +1050,10 @@ fn alternatives(
     let mut choices = Vec::new();
     let mut offer = |choice: String| {
         let valid = parse_choices(&json!([choice]).to_string(), 5);
-        if let Some(choice) = valid.into_iter().next() {
-            if seen.insert(casefold(choice.trim_matches(is_space))) {
+        if let Some(choice) = valid.into_iter().next()
+            && seen.insert(casefold(choice.trim_matches(is_space))) {
                 choices.push(choice);
             }
-        }
     };
     let mut attempts = 5;
     let mut word = if !anchor.is_empty() {
@@ -1049,11 +1097,9 @@ fn alternatives(
         if let Some(choice) = parse_choices(&json!([choice]).to_string(), 5)
             .into_iter()
             .next()
-        {
-            if seen.insert(casefold(choice.trim_matches(is_space))) {
+            && seen.insert(casefold(choice.trim_matches(is_space))) {
                 choices.push(choice);
             }
-        }
     }
     if !choices.is_empty() && !cancel.load(Ordering::Acquire) {
         emit(&serde_json::to_string(&choices)?)?;
@@ -1108,6 +1154,26 @@ pub struct GgufProvider {
     #[cfg(feature = "native-smoke")]
     sampler_seeds: Vec<SamplerSeedObservation>,
 }
+/// Shared guided-completion grammar. End-of-line completions always pin the
+/// stall-prevention shape; mid-text insertions allow clean abstention.
+pub(crate) fn completion_grammar(healing: &str, suffix: &str) -> Option<String> {
+    let mid_text = !suffix.trim().is_empty();
+    if !healing.is_empty() {
+        if mid_text {
+            Some(format!("root ::= {} [^\\n\\r]*", writing::json(healing)))
+        } else {
+            Some(format!(
+                "root ::= {} [^\\n\\r]* [^ \\t\\n\\r.,!?;:] [^\\n\\r]*",
+                writing::json(healing)
+            ))
+        }
+    } else if mid_text {
+        None
+    } else {
+        Some("root ::= [^\\n\\r]* [^ \\t\\n\\r.,!?;:] [^\\n\\r]*".into())
+    }
+}
+
 impl GgufProvider {
     pub fn new(config: Config) -> Self {
         Self {
@@ -1147,15 +1213,7 @@ impl GgufProvider {
             !self.config.model_path.is_empty(),
             "Choose a base-model GGUF file in Settings, or configure a local Ollama server."
         );
-        let path = if let Some(rest) = self.config.model_path.strip_prefix("~/") {
-            PathBuf::from(
-                std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-                    .context("The model home directory is unavailable.")?,
-            )
-            .join(rest)
-        } else {
-            PathBuf::from(&self.config.model_path)
-        };
+        let path = crate::paths::expand_user(std::ffi::OsStr::new(&self.config.model_path))?;
         let model = NativeModel::open(&path, &self.config.acceleration)?;
         if self.config.prompt_style == "writing" {
             self.framing.validate_guided(&model)?;
@@ -1203,14 +1261,17 @@ impl GgufProvider {
         } else {
             None
         };
-        let grammar = if utility {
+        let grammar = if options.writing_review {
+            Some(crate::grammar::REVIEW_GRAMMAR.into())
+        } else if options.grammar_check {
+            Some(crate::grammar::RESPONSE_GRAMMAR.into())
+        } else if utility {
             Some(UTILITY_GRAMMAR.into())
-        } else if !healing.is_empty() {
-            Some(format!("root ::= {} [^\\n\\r]* [^ \\t\\n\\r.,!?;:] [^\\n\\r]*", writing::json(&healing)))
         } else {
-            Some("root ::= [^\\n\\r]* [^ \\t\\n\\r.,!?;:] [^\\n\\r]*".into())
+            completion_grammar(&healing, suffix)
         };
-        let native_limit = (self.config.max_tokens as usize)
+        let native_limit = options
+            .token_budget(&self.config)
             .checked_add(replay_tokens)
             .context("Native token budget overflow.")?
             .min(model.context_size().saturating_sub(tokens.len() + 1));
@@ -1219,6 +1280,10 @@ impl GgufProvider {
         }
         let mut output = OutputStream::new(prefix, suffix, &self.config, options);
         let mut replay = HealingReplay::new(&healing);
+        let mut sampler = SamplerOptions::for_family(family.as_deref(), diverse);
+        if options.grammar_check {
+            sampler.temperature = 0.0;
+        }
         #[cfg(feature = "native-smoke")]
         let requested_override = {
             ensure!(
@@ -1234,7 +1299,7 @@ impl GgufProvider {
         let generated = model.generate(
             &tokens,
             native_limit,
-            SamplerOptions::for_family(family.as_deref(), diverse),
+            sampler,
             grammar.as_deref(),
             &native_stops(family.as_deref(), utility),
             cancel,
@@ -1268,10 +1333,9 @@ impl GgufProvider {
 }
 impl Provider for GgufProvider {
     fn prepare(&mut self) -> Result<()> {
-        if self.model.is_some() {
+        if let Some(model) = self.model.as_ref() {
             if self.config.prompt_style == "writing" {
-                self.framing
-                    .validate_guided(self.model.as_ref().expect("loaded model"))?;
+                self.framing.validate_guided(model)?;
             }
             return Ok(());
         }
@@ -1312,6 +1376,7 @@ impl Provider for GgufProvider {
         cancel: &AtomicBool,
         emit: &mut dyn FnMut(&str) -> Result<()>,
     ) -> Result<()> {
+        options.validate_grammar_mode()?;
         #[cfg(feature = "native-smoke")]
         self.sampler_seeds.clear();
         self.metrics = Some(RequestMetrics {
@@ -1323,7 +1388,9 @@ impl Provider for GgufProvider {
         let started = std::time::Instant::now();
         let mut offered = false;
         let mut observe = |text: &str| {
-            offered = if options.alternatives || !options.utility.is_empty() {
+            offered = if options.grammar_check {
+                crate::grammar::has_proposal(text, options.writing_review).unwrap_or(false)
+            } else if options.alternatives || !options.utility.is_empty() {
                 text.trim_end().ends_with(']') && !parse_choices(text, 5).is_empty()
             } else {
                 !text.is_empty()
@@ -1515,13 +1582,24 @@ impl ServerProvider {
             prepare_client: Self::local_client(Duration::from_secs(120))?,
         })
     }
+    fn ollama_keep_alive(&self) -> Value {
+        if self.config.idle_release_seconds == 0 {
+            json!(-1)
+        } else {
+            json!(format!("{}s", self.config.idle_release_seconds))
+        }
+    }
     fn local_client(timeout: Duration) -> Result<reqwest::blocking::Client> {
-        // Blocking-client timeout bounds individual connect/read/write waits.
-        // RequestBuilder::timeout would additionally install an async total
-        // deadline and truncate healthy streams whose aggregate time is longer.
+        // Blocking-client timeout bounds individual connect/read waits: each
+        // Response::read gets a fresh deadline, so healthy SSE/Ollama streams
+        // survive longer than the operation timeout as long as each read is
+        // active. RequestBuilder::timeout would additionally install an async
+        // total deadline and truncate healthy streams whose aggregate time is
+        // longer. connect_timeout is kept explicit for the dial phase.
         Ok(reqwest::blocking::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(timeout)
             .timeout(timeout)
             .build()?)
     }
@@ -1586,6 +1664,10 @@ impl ServerProvider {
         options: &GenerationOptions,
         diverse: bool,
     ) -> Result<(String, Value)> {
+        ensure!(
+            !options.grammar_check,
+            "Grammar checking currently requires a compatible local GGUF model."
+        );
         let prompt = server_prompt(
             &self.config,
             last_scalars(prefix, self.config.context_chars as usize),
@@ -1601,7 +1683,7 @@ impl ServerProvider {
         if self.config.backend == "ollama" {
             Ok((
                 "/api/generate".into(),
-                json!({"model": self.config.model, "prompt": prompt, "raw":true, "stream":true, "keep_alive":0,
+                json!({"model": self.config.model, "prompt": prompt, "raw":true, "stream":true, "keep_alive":self.ollama_keep_alive(),
                 "options":{"num_predict":self.config.max_tokens,"temperature":temperature,"repeat_penalty":if self.config.prompt_style == "writing" {1.0} else {1.1},"stop":stop}}),
             ))
         } else {
@@ -1636,18 +1718,16 @@ impl ServerProvider {
             };
             if let Some((text, reason, done)) =
                 parse_server_piece(&line, self.config.backend == "ollama")?
-            {
-                if !output.push(&text, reason, cancel, emit)? || done {
+                && (!output.push(&text, reason, cancel, emit)? || done) {
                     break;
                 }
-            }
         }
         output.finish(cancel, emit)
     }
 }
 impl Provider for ServerProvider {
     fn prepare(&mut self) -> Result<()> {
-        let payload = json!({"model":self.config.model,"keep_alive":0,"stream":false});
+        let payload = json!({"model":self.config.model,"keep_alive":self.ollama_keep_alive(),"stream":false});
         let response = if self.config.backend == "ollama" {
             self.open(&self.prepare_client, "/api/generate", Some(&payload))?
         } else {
@@ -1671,6 +1751,7 @@ impl Provider for ServerProvider {
         cancel: &AtomicBool,
         emit: &mut dyn FnMut(&str) -> Result<()>,
     ) -> Result<()> {
+        options.validate_grammar_mode()?;
         if options.alternatives {
             alternatives(
                 prefix,
@@ -1980,6 +2061,26 @@ mod tests {
         })?;
         Ok(values)
     }
+    #[test]
+    fn grammar_proposals_are_atomic_and_keep_script_formatting() {
+        let options = crate::grammar::options("آنها می‌رود.").unwrap();
+        let response = r#"["آنها می‌روند."]"#;
+        for (split, _) in response.char_indices() {
+            let shown = outputs(
+                &[
+                    (&response[..split], None),
+                    (&response[split..], Some(FinishReason::Stop)),
+                ],
+                "",
+                &options,
+            )
+            .unwrap();
+            assert_eq!(shown, [response]);
+        }
+        let truncated = &response[..response.len() - 1];
+        assert!(outputs(&[(truncated, Some(FinishReason::Length))], "", &options).is_err());
+    }
+
     #[test]
     fn ordinary_publications_are_append_only_across_unicode_and_suffix_splits() {
         let options = GenerationOptions {
@@ -4094,7 +4195,7 @@ mod tests {
         let (request, payload) = server.join().unwrap();
         assert!(request.starts_with("POST /api/generate "));
         assert_eq!(payload["raw"], true);
-        assert_eq!(payload["keep_alive"], 0);
+        assert_eq!(payload["keep_alive"], "300s");
         assert_eq!(payload["options"]["num_predict"], 24);
         let (endpoint,server)=serve(b": comment\n\ndata: {\"choices\":[{\"text\":\" ready.\",\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_vec(),"200 OK");
         let mut provider = ServerProvider::new(Config {
@@ -4184,6 +4285,41 @@ mod tests {
         provider.prepare_client = ServerProvider::local_client(Duration::from_millis(400)).unwrap();
         provider.prepare().unwrap();
         server.join().unwrap();
+    }
+    #[test]
+    fn ollama_keep_alive_follows_idle_release_seconds() {
+        for (idle, expected) in [
+            (300, json!("300s")),
+            (0, json!(-1)),
+            (120, json!("120s")),
+        ] {
+            let (endpoint, server) = serve(b"{\"models\":[]}".to_vec(), "200 OK");
+            let mut provider = ServerProvider::new(Config {
+                backend: "ollama".into(),
+                endpoint,
+                idle_release_seconds: idle,
+                ..Config::default()
+            })
+            .unwrap();
+            provider.prepare().unwrap();
+            let (_, payload) = server.join().unwrap();
+            assert_eq!(payload["keep_alive"], expected);
+        }
+    }
+    #[test]
+    fn completion_grammar_allows_mid_text_abstention_only_without_healing() {
+        let stall_free = "root ::= [^\\n\\r]* [^ \\t\\n\\r.,!?;:] [^\\n\\r]*";
+        assert_eq!(completion_grammar("", "").as_deref(), Some(stall_free));
+        assert_eq!(completion_grammar("", "   ").as_deref(), Some(stall_free));
+        assert_eq!(
+            completion_grammar(" wor", "").as_deref(),
+            Some("root ::= \" wor\" [^\\n\\r]* [^ \\t\\n\\r.,!?;:] [^\\n\\r]*")
+        );
+        assert_eq!(completion_grammar("", " tomorrow."), None);
+        assert_eq!(
+            completion_grammar(" wor", " tomorrow.").as_deref(),
+            Some("root ::= \" wor\" [^\\n\\r]*")
+        );
     }
     #[test]
     fn silent_stream_read_still_times_out() {

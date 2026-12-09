@@ -102,6 +102,17 @@ pub struct HistoryRecord {
     pub created_at: String,
     pub authored_spans: Vec<(usize, usize)>,
 }
+impl Drop for HistoryRecord {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.id.zeroize();
+        self.app_id.zeroize();
+        self.domain.zeroize();
+        self.text.zeroize();
+        self.created_at.zeroize();
+        self.authored_spans.clear();
+    }
+}
 
 /// Internal deletion-propagation data, not a diagnostic or export payload.
 pub struct RetentionResult {
@@ -397,7 +408,7 @@ impl HistoryStore {
         for entry in entries {
             match DateTime::parse_from_rfc3339(&entry.record.created_at) {
                 Ok(created_at) if created_at < cutoff => {
-                    result.deleted_ids.push(entry.record.id);
+                    result.deleted_ids.push(entry.record.id.clone());
                 }
                 Ok(_) => {}
                 Err(_) => result.unknown_timestamp_count += 1,
@@ -451,8 +462,11 @@ impl HistoryStore {
             count
         } else {
             self.temporarily_unlocked(&mut state, unlock, |state| {
+                let mut connection = self.connect()?;
+                let transaction = connection
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 let identifiers: Vec<String> = self
-                    .entries(state, None)?
+                    .entries_on(&transaction, state, None)?
                     .into_iter()
                     .filter(|entry| {
                         if let Some(domain) = &domain {
@@ -461,10 +475,8 @@ impl HistoryStore {
                             Some(entry.record.app_id.as_str()) == app
                         }
                     })
-                    .map(|entry| entry.record.id)
+                    .map(|entry| entry.record.id.clone())
                     .collect();
-                let mut connection = self.connect()?;
-                let transaction = connection.transaction()?;
                 let mut count = 0;
                 for identifier in identifiers {
                     count += transaction.execute("DELETE FROM history WHERE id=?", [identifier])?;
@@ -509,9 +521,9 @@ impl HistoryStore {
             let mut apps = BTreeMap::<String, u64>::new();
             let mut domains = BTreeMap::<String, u64>::new();
             for entry in self.entries(state, None)? {
-                *apps.entry(entry.record.app_id).or_default() += 1;
+                *apps.entry(entry.record.app_id.clone()).or_default() += 1;
                 if !entry.record.domain.is_empty() {
-                    *domains.entry(entry.record.domain).or_default() += 1;
+                    *domains.entry(entry.record.domain.clone()).or_default() += 1;
                 }
             }
             Ok(json!({"available": true, "apps": apps, "domains": domains}))
@@ -820,24 +832,30 @@ impl HistoryStore {
             directory.mode(0o700);
         }
         directory.create(parent)?;
-        // Create privately before SQLite opens it; don't leave a permissive
-        // creation window even with a permissive process umask.
+        // Create privately before SQLite opens it; refuse symlinks and tighten
+        // permissions via the opened descriptor rather than a path-based chmod.
         let mut options = fs::OpenOptions::new();
         options.create(true).append(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            let file = options.open(&self.path)?;
+            let meta = file.metadata()?;
+            ensure!(
+                meta.is_file() && meta.uid() == unsafe { libc::geteuid() },
+                "History database path must be an owned regular file."
+            );
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            drop(file);
         }
-        drop(options.open(&self.path)?);
-        #[cfg(unix)]
+        #[cfg(not(unix))]
         {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600))?;
+            drop(options.open(&self.path)?);
         }
         let connection = Connection::open(&self.path)?;
         connection.busy_timeout(Duration::from_secs(2))?;
-        connection.execute_batch("PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS history (id TEXT PRIMARY KEY, sealed BLOB NOT NULL); CREATE TABLE IF NOT EXISTS statistics (day TEXT, app TEXT, completions INTEGER, words INTEGER, characters INTEGER, PRIMARY KEY(day,app));")?;
+        connection.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS history (id TEXT PRIMARY KEY, sealed BLOB NOT NULL); CREATE TABLE IF NOT EXISTS statistics (day TEXT, app TEXT, completions INTEGER, words INTEGER, characters INTEGER, PRIMARY KEY(day,app));")?;
         Ok(connection)
     }
 }
@@ -896,8 +914,8 @@ fn learning_entry(entry: Entry) -> Option<LearningEntry> {
     }
     let (vocabulary, features) = style_features(&fragments);
     Some(LearningEntry {
-        app: entry.record.app_id,
-        domain: entry.record.domain,
+        app: entry.record.app_id.clone(),
+        domain: entry.record.domain.clone(),
         language,
         vocabulary,
         features,
@@ -910,6 +928,18 @@ struct LearningEntry {
     language: String,
     vocabulary: BTreeMap<String, u64>,
     features: Features,
+}
+impl Drop for LearningEntry {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.app.zeroize();
+        self.domain.zeroize();
+        self.language.zeroize();
+        let vocab = std::mem::take(&mut self.vocabulary);
+        for (mut word, _) in vocab {
+            word.zeroize();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1023,8 +1053,8 @@ fn has_sensitive_pattern(text: &str) -> bool {
             {
                 return true;
             }
-            if get_general_category(character) == GeneralCategory::DecimalNumber {
-                if let Some(candidate) = SENSITIVE_CARD.find(suffix) {
+            if get_general_category(character) == GeneralCategory::DecimalNumber
+                && let Some(candidate) = SENSITIVE_CARD.find(suffix) {
                     let mut digits = 0;
                     // The Python regex may backtrack from its greedy end to a
                     // boundary after any of 13..=19 digits (or its separator).
@@ -1039,7 +1069,6 @@ fn has_sensitive_pattern(text: &str) -> bool {
                         }
                     }
                 }
-            }
         }
         previous_word = word;
     }
@@ -1556,19 +1585,26 @@ fn linux_backend() -> Result<LinuxBackend> {
     let wallet_viable = |name: &str| {
         active.iter().any(|value| value == name) && activatable.iter().any(|value| value == name)
     };
+    let kwallet6 = "org.kde.kwalletd6";
     let kwallet5 = "org.kde.kwalletd5";
     let kde = std::env::var("XDG_CURRENT_DESKTOP")
         .unwrap_or_default()
         .split(':')
         .any(|desktop| desktop == "KDE");
-    // Match Python's priorities: KDE's KWallet5 5.1, SecretService 5,
-    // non-KDE KWallet5 4.9, KWallet4 one point lower. An unlock refusal
-    // never falls through to creating a different backend/key.
+    // Match Python's priorities while supporting KDE Plasma 6's kwalletd6:
+    // KDE KWallet6/5, SecretService, non-KDE KWallet6/5, KWallet4. An unlock
+    // refusal never falls through to creating a different backend/key.
+    if kde && wallet_viable(kwallet6) {
+        return Ok(LinuxBackend::KWallet(kwallet6, "/modules/kwalletd6"));
+    }
     if kde && wallet_viable(kwallet5) {
         return Ok(LinuxBackend::KWallet(kwallet5, "/modules/kwalletd5"));
     }
     if viable("org.freedesktop.secrets") {
         return Ok(LinuxBackend::SecretService);
+    }
+    if wallet_viable(kwallet6) {
+        return Ok(LinuxBackend::KWallet(kwallet6, "/modules/kwalletd6"));
     }
     if wallet_viable(kwallet5) {
         return Ok(LinuxBackend::KWallet(kwallet5, "/modules/kwalletd5"));

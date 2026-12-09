@@ -277,12 +277,11 @@ impl InputMonitor {
     fn new(state: &Rc<EditorState>) -> Result<Self> {
         let weak = Rc::downgrade(state);
         let handler = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
-            if let Some(state) = weak.upgrade() {
-                if state.active.get() {
+            if let Some(state) = weak.upgrade()
+                && state.active.get() {
                     state.clear();
                     state.queued_accept.borrow_mut().take();
                 }
-            }
             event.as_ptr()
         });
         let mask = NSEventMask::LeftMouseDown
@@ -383,11 +382,10 @@ fn expanded_path(path: &str) -> PathBuf {
             .map(PathBuf::from)
             .unwrap_or_else(|| path.into());
     }
-    if let Some(tail) = path.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
+    if let Some(tail) = path.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME") {
             return PathBuf::from(home).join(tail);
         }
-    }
     path.into()
 }
 fn same_model_path(left: &str, right: &str) -> bool {
@@ -830,12 +828,11 @@ impl Welcome {
         Ok(true)
     }
     fn remember_editor(&mut self) {
-        if let Some(editor) = self.editor.as_ref() {
-            if let Ok(snapshot) = read_editor(editor.as_ref()) {
+        if let Some(editor) = self.editor.as_ref()
+            && let Ok(snapshot) = read_editor(editor.as_ref()) {
                 self.draft = snapshot.text.to_string();
                 self.caret = snapshot.caret;
             }
-        }
     }
     fn stop_preview(&mut self, as_action: bool) -> Result<bool> {
         self.remember_editor();
@@ -853,11 +850,10 @@ impl Welcome {
         self.reap_preview()
     }
     fn reap_preview(&mut self) -> Result<bool> {
-        if let Some(session) = self.session.as_mut() {
-            if !session.close()? {
+        if let Some(session) = self.session.as_mut()
+            && !session.close()? {
                 return Ok(false);
             }
-        }
         self.session = None;
         self.session_config = None;
         self.stopping = false;
@@ -1042,6 +1038,7 @@ impl Welcome {
             set_string(label, text);
         }
     }
+    #[allow(clippy::too_many_arguments)]
     fn label(&self, text: &str, x: f64, y: f64, w: f64, h: f64, size: f64, bold: bool) -> Obj {
         let label = self.kit.label(text, rect(x, y, w, h), size, bold);
         add(&self.root, &label);

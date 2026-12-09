@@ -69,18 +69,21 @@ pub fn run(bundle: &Path, assets: &Path, output: &Path) -> Result<()> {
         );
         Ok(())
     });
-    if result.is_ok() {
-        if let Err(error) = fs::remove_dir_all(&work) {
-            receipt["failure"] =
-                json!(redact(&format!("owned disposable cleanup failed: {error}")));
-            receipt["preserved_disposable_directory"] = json!(work);
-            json_new(&receipt_path, &receipt)?;
-            return Err(error.into());
+    match result.as_ref() {
+        Ok(()) => {
+            if let Err(error) = fs::remove_dir_all(&work) {
+                receipt["failure"] =
+                    json!(redact(&format!("owned disposable cleanup failed: {error}")));
+                receipt["preserved_disposable_directory"] = json!(work);
+                json_new(&receipt_path, &receipt)?;
+                return Err(error.into());
+            }
+            receipt["passed"] = json!(true);
         }
-        receipt["passed"] = json!(true);
-    } else {
-        receipt["failure"] = json!(redact(&format!("{:#}", result.as_ref().unwrap_err())));
-        receipt["preserved_disposable_directory"] = json!(work);
+        Err(error) => {
+            receipt["failure"] = json!(redact(&format!("{error:#}")));
+            receipt["preserved_disposable_directory"] = json!(work);
+        }
     }
     json_new(&receipt_path, &receipt)?;
     result
@@ -498,11 +501,10 @@ fn signing_identity(path: &Path) -> Result<Value> {
         if let Some(value) = line.strip_prefix("Authority=") {
             authorities.push(value.to_owned());
         }
-        if let Some(value) = line.strip_prefix("TeamIdentifier=") {
-            if value != "not set" {
+        if let Some(value) = line.strip_prefix("TeamIdentifier=")
+            && value != "not set" {
                 team = Some(value.to_owned());
             }
-        }
         if let Some(value) = line.strip_prefix("Identifier=") {
             identifier = Some(value.to_owned());
         }

@@ -157,7 +157,7 @@ pub(crate) struct Writing {
     pub options: GenerationOptions,
 }
 enum Input {
-    Request(Request),
+    Request(Box<Request>),
     Proceed(u64),
     Cancel,
     Stop,
@@ -213,6 +213,8 @@ fn parse_input(bytes: &[u8]) -> Result<Input> {
                         "context",
                         "personalization",
                         "utility",
+                        "grammar_check",
+                        "writing_review",
                         "anchor",
                         "max_words",
                         "alternatives",
@@ -254,26 +256,38 @@ fn parse_input(bytes: &[u8]) -> Result<Input> {
                     None => false,
                     Some(value) => value.as_bool().context("Invalid alternatives mode")?,
                 };
+                let grammar_check = match data.get("grammar_check") {
+                    None => false,
+                    Some(value) => value.as_bool().context("Invalid grammar mode")?,
+                };
+                let writing_review = match data.get("writing_review") {
+                    None => false,
+                    Some(value) => value.as_bool().context("Invalid writing review mode")?,
+                };
+                let options = GenerationOptions {
+                    instructions: request_text(data, "instructions", 26000)?,
+                    context: request_text(data, "context", 8000)?,
+                    personalization: request_text(data, "personalization", 2048)?,
+                    utility: request_text(data, "utility", 24000)?,
+                    grammar_check,
+                    writing_review,
+                    anchor: request_text(data, "anchor", MAX_RESULT_CHARS)?,
+                    max_words: words as u32,
+                    alternatives,
+                };
+                options.validate_grammar_mode()?;
                 Some(Writing {
                     prefix: request_text(data, "prefix", 8000)?,
                     suffix: request_text(data, "suffix", 8000)?,
-                    options: GenerationOptions {
-                        instructions: request_text(data, "instructions", 26000)?,
-                        context: request_text(data, "context", 8000)?,
-                        personalization: request_text(data, "personalization", 2048)?,
-                        utility: request_text(data, "utility", 24000)?,
-                        anchor: request_text(data, "anchor", MAX_RESULT_CHARS)?,
-                        max_words: words as u32,
-                        alternatives,
-                    },
+                    options,
                 })
             };
-            Ok(Input::Request(Request {
+            Ok(Input::Request(Box::new(Request {
                 id,
                 ticket: 0,
                 config,
                 writing,
-            }))
+            })))
         }
         "proceed" => {
             exact_fields(data, &["type", "id"], &[])?;
@@ -486,14 +500,18 @@ fn read_input<R: Read, W: Write>(
                 let ticket = state.next_ticket;
                 request.ticket = ticket;
                 state.cancel.store(true, Ordering::Release);
-                let superseded = state.pending.replace(request).map(|request| request.id);
+                let superseded = state.pending.replace(*request).map(|request| request.id);
                 shared.changed.notify_all();
+                drop(state);
                 if let Some(id) = superseded {
                     output.send(WorkerEvent::new("done", id))?;
                 }
                 // Do not overlap native DLL/CRT preparation with a blocking read
                 // from the process standard input (particularly on Windows).
-                if native {
+                // On Unix the reader keeps draining stdin so Cancel/Stop frames
+                // are handled while `prepare()` is still running.
+                if cfg!(target_os = "windows") && native {
+                    let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
                     while state.input_ready != ticket && !state.stopped {
                         state = shared
                             .changed
@@ -616,12 +634,14 @@ where
                 }
                 {
                     let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut event = WorkerEvent::new("ready", id);
-                    event.model_loaded = provider_ready;
-                    output.send(event)?;
                     state.awaiting_proceed = true;
                     state.input_ready = request.ticket;
                     shared.changed.notify_all();
+                    drop(state);
+                    let mut event = WorkerEvent::new("ready", id);
+                    event.model_loaded = provider_ready;
+                    output.send(event)?;
+                    let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
                     while !state.allowed && !cancel.load(Ordering::Acquire) && !state.stopped {
                         state = shared
                             .changed
@@ -797,6 +817,29 @@ mod tests {
     }
     fn valid(value: &Value) -> bool {
         parse_input(&encode_frame(value).unwrap()).is_ok()
+    }
+
+    #[test]
+    fn grammar_requests_have_a_distinct_mode_without_context_or_personalization() {
+        let mut frame = generate();
+        frame["grammar_check"] = true.into();
+        assert!(!valid(&frame));
+        frame["utility"] = crate::grammar::options("They goes.")
+            .unwrap()
+            .utility
+            .into();
+        assert!(valid(&frame));
+        for (key, value) in [
+            ("grammar_check", "true".into()),
+            ("context", "window text".into()),
+            ("personalization", "writing history".into()),
+            ("instructions", "writing preferences".into()),
+            ("alternatives", true.into()),
+        ] {
+            let mut invalid = frame.clone();
+            invalid[key] = value;
+            assert!(!valid(&invalid), "{key} accepted");
+        }
     }
 
     #[test]

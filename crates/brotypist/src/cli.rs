@@ -3,7 +3,7 @@ use crate::runtime::Worker;
 use crate::ui::settings::SettingsDraft;
 use crate::{
     config::{Config, load_config, save_config},
-    models,
+    grammar, models,
     providers::{GenerationOptions, create_provider},
 };
 #[cfg(target_os = "linux")]
@@ -12,7 +12,6 @@ use anyhow::{Result, bail, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::{
     io::{self, Read, Write},
-    path::Path,
     sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
@@ -47,6 +46,11 @@ struct Cli {
 enum Commands {
     Doctor,
     Complete,
+    /// Check or correct text on stdin with a compatible local GGUF model.
+    Grammar {
+        #[arg(value_enum)]
+        action: GrammarAction,
+    },
     Wayland {
         #[arg(value_enum)]
         action: WaylandAction,
@@ -69,6 +73,13 @@ enum Commands {
 #[derive(Clone, Debug, ValueEnum)]
 enum WaylandAction {
     Install,
+}
+#[derive(Clone, Debug, ValueEnum)]
+enum GrammarAction {
+    /// Print JSON with the proposed correction, if any.
+    Check,
+    /// Print the proposed correction or the original text.
+    Fix,
 }
 #[derive(Clone, Debug, ValueEnum)]
 enum ModelAction {
@@ -137,10 +148,12 @@ fn dispatch(args: Cli) -> Result<i32> {
         return update(action);
     }
     if let Some(path) = args.model_path {
-        let name = Path::new(&path).file_name().and_then(|name| name.to_str());
-        let known = models::presets()
-            .iter()
-            .find(|preset| Some(preset.filename.as_str()) == name);
+        let expanded = crate::paths::expand_user(std::ffi::OsStr::new(&path)).ok();
+        let known = models::presets().iter().find(|preset| {
+            expanded
+                .as_ref()
+                .is_some_and(|p| models::model_path(preset).ok().as_ref() == Some(p))
+        });
         config.backend = "gguf".into();
         config.model_path = path;
         config.prompt_style = known
@@ -161,6 +174,7 @@ fn dispatch(args: Cli) -> Result<i32> {
     match args.command {
         Some(Commands::Doctor) => doctor(&config),
         Some(Commands::Complete) => complete(config),
+        Some(Commands::Grammar { action }) => grammar(config, action),
         Some(Commands::Model {
             action,
             preset,
@@ -207,7 +221,7 @@ fn dispatch(args: Cli) -> Result<i32> {
                         candidate.validate()?;
                         let draft = SettingsDraft::from_configs(&baseline, &candidate)?;
                         let mut worker = crate::process_client::WorkerClient::new()?;
-                        let validation = validate_selection(&candidate, &mut worker);
+                        let validation = validate_selection(&candidate, &mut worker, Some(&preset.id));
                         let cleanup = worker.stop();
                         validation?;
                         cleanup?;
@@ -258,7 +272,11 @@ fn dispatch(args: Cli) -> Result<i32> {
     }
 }
 
-fn validate_selection(config: &Config, worker: &mut dyn Worker) -> Result<()> {
+fn validate_selection(
+    config: &Config,
+    worker: &mut dyn Worker,
+    already_verified_preset: Option<&str>,
+) -> Result<()> {
     let mut targets = Vec::new();
     if config.backend == "gguf" && config.battery_model != "same" {
         let preset = models::get_preset(&config.battery_model)?;
@@ -270,14 +288,12 @@ fn validate_selection(config: &Config, worker: &mut dyn Worker) -> Result<()> {
     }
     targets.push(config.clone());
     for target in targets {
-        if !target.model_id.is_empty() {
-            let preset = models::get_preset(&target.model_id)?.clone();
+        if !target.model_id.is_empty()
+            && already_verified_preset != Some(target.model_id.as_str())
+        {
+            let preset = models::get_preset(&target.model_id)?;
             let path = crate::paths::expand_user(std::ffi::OsStr::new(&target.model_path))?;
-            std::thread::spawn(move || {
-                models::verify_catalogue_file(&preset, &path, &models::DownloadCancellation::new())
-            })
-            .join()
-            .map_err(|_| anyhow::anyhow!("Model integrity worker stopped."))??;
+            models::verify_catalogue_file(preset, &path, &models::DownloadCancellation::new())?;
         }
         let deadline = Instant::now() + Duration::from_secs(120);
         let ticket = worker.release()?;
@@ -346,16 +362,19 @@ fn doctor(config: &Config) -> Result<i32> {
     Ok(0)
 }
 fn expanded_model_path(value: &str) -> std::path::PathBuf {
-    if let Some(rest) = value.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
-            return Path::new(&home).join(rest);
-        }
-    }
-    value.into()
+    crate::paths::expand_user(std::ffi::OsStr::new(value)).unwrap_or_else(|_| value.into())
 }
 fn complete(config: Config) -> Result<i32> {
-    let mut prefix = String::new();
-    io::stdin().read_to_string(&mut prefix)?;
+    const MAX_COMPLETE_BYTES: usize = 1024 * 1024;
+    let mut bytes = Vec::new();
+    io::stdin()
+        .take((MAX_COMPLETE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= MAX_COMPLETE_BYTES,
+        "Completion input exceeds 1 MiB."
+    );
+    let prefix = String::from_utf8(bytes)?;
     ensure!(
         !prefix.trim().is_empty(),
         "Provide text on stdin, e.g. printf 'The capital of France is' | brotypist complete"
@@ -369,12 +388,60 @@ fn complete(config: Config) -> Result<i32> {
         },
         ..Default::default()
     };
+    let result = generate_text(config, &prefix, &options)?;
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(result.as_bytes())?;
+    stdout.flush()?;
+    Ok(0)
+}
+
+fn grammar(config: Config, action: GrammarAction) -> Result<i32> {
+    ensure!(
+        config.backend == "gguf",
+        "Grammar checking currently requires a compatible local GGUF model."
+    );
+    // UTF-8 needs at most four bytes per Unicode scalar. Read one extra
+    // byte to distinguish oversized input from a complete passage.
+    let max_bytes = grammar::MAX_INPUT_CHARS * 4;
+    let mut input = Vec::new();
+    io::stdin()
+        .take((max_bytes + 1) as u64)
+        .read_to_end(&mut input)?;
+    ensure!(
+        input.len() <= max_bytes,
+        "Grammar checking supports up to {} Unicode characters per request.",
+        grammar::MAX_INPUT_CHARS
+    );
+    let original = String::from_utf8(input)?;
+    let options = grammar::options(&original)?;
+    let response = generate_text(config, "", &options)?;
+    let correction = grammar::correction(&original, &response)?;
+    let mut stdout = io::stdout().lock();
+    match action {
+        GrammarAction::Check => {
+            let result = if let Some(text) = correction {
+                serde_json::json!({"status": "correction_available", "correction": text})
+            } else {
+                serde_json::json!({"status": "no_correction"})
+            };
+            serde_json::to_writer(&mut stdout, &result)?;
+            stdout.write_all(b"\n")?;
+        }
+        GrammarAction::Fix => {
+            stdout.write_all(correction.as_deref().unwrap_or(&original).as_bytes())?
+        }
+    }
+    stdout.flush()?;
+    Ok(0)
+}
+
+fn generate_text(config: Config, prefix: &str, options: &GenerationOptions) -> Result<String> {
     let mut provider = create_provider(config)?;
     let mut result = String::new();
     let generated = provider.stream(
-        &prefix,
+        prefix,
         "",
-        &options,
+        options,
         &AtomicBool::new(false),
         &mut |cumulative| {
             result.clear();
@@ -385,9 +452,7 @@ fn complete(config: Config) -> Result<i32> {
     let closed = provider.close();
     generated?;
     closed?;
-    io::stdout().lock().write_all(result.as_bytes())?;
-    io::stdout().flush()?;
-    Ok(0)
+    Ok(result)
 }
 
 fn update(action: &UpdateAction) -> Result<i32> {
@@ -575,16 +640,16 @@ mod tests {
             vec![WorkerEvent::new("prepared", 7), WorkerEvent::new("done", 7)],
             true,
         );
-        validate_selection(&config, &mut valid).unwrap();
+        validate_selection(&config, &mut valid, None).unwrap();
         assert_eq!(valid.validations, 1);
         assert_eq!(valid.ordinary_prepares, 0);
         let mut no_prepared = worker(
             vec![WorkerEvent::new("prepared", 6), WorkerEvent::new("done", 7)],
             true,
         );
-        assert!(validate_selection(&config, &mut no_prepared).is_err());
+        assert!(validate_selection(&config, &mut no_prepared, None).is_err());
         let mut zero_only = worker(Vec::new(), false);
-        assert!(validate_selection(&config, &mut zero_only).is_err());
+        assert!(validate_selection(&config, &mut zero_only, None).is_err());
         assert_eq!(zero_only.ordinary_prepares, 0);
     }
     #[test]
@@ -605,6 +670,6 @@ mod tests {
             ],
             true,
         );
-        assert!(validate_selection(&config, &mut failed).is_err());
+        assert!(validate_selection(&config, &mut failed, None).is_err());
     }
 }

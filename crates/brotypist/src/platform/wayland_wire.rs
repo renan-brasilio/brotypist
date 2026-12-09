@@ -345,7 +345,7 @@ fn valid_image(width: i32, height: i32, stride: i32, scale: i32) -> Option<usize
         .filter(|s| *s <= MAX_IMAGE)
 }
 pub(super) type UiCallback = Arc<dyn Fn(String) + Send + Sync>;
-pub(super) struct Wire {
+pub(super) struct WireState {
     display: Proxy,
     registry: Proxy,
     compositor: Proxy,
@@ -396,123 +396,7 @@ pub(super) struct Wire {
     #[cfg(test)]
     forwarded: Option<Vec<KeyEdge>>,
 }
-impl Wire {
-    fn allocate_state(policy: ObservationPolicy) -> Box<Self> {
-        let mut state = ContextState::default();
-        state.generation = 1;
-        Box::new(Self {
-            display: ptr::null_mut(),
-            registry: ptr::null_mut(),
-            compositor: ptr::null_mut(),
-            shm: ptr::null_mut(),
-            seat: ptr::null_mut(),
-            pointer: ptr::null_mut(),
-            method: ptr::null_mut(),
-            context: ptr::null_mut(),
-            panel_proxy: ptr::null_mut(),
-            panel_surface: ptr::null_mut(),
-            surface: ptr::null_mut(),
-            keyboard: ptr::null_mut(),
-            xkb: ptr::null_mut(),
-            keymap: ptr::null_mut(),
-            keys: ptr::null_mut(),
-            modifiers: 128,
-            ids: [0; 5],
-            buffers: Default::default(),
-            pairs: Default::default(),
-            state,
-            panel: Default::default(),
-            failed: false,
-            stopped: false,
-            wants_write: false,
-            visible: false,
-            pointer_inside: false,
-            pointer_xy: [0; 2],
-            policy,
-            callback: None,
-            enabled: true,
-            ui_callback: None,
-            input_callback: None,
-            revision: 0,
-            user_revision: 0,
-            timestamp: None,
-            app: String::new(),
-            domain: String::new(),
-            choices: None,
-            menu_generation: 0,
-            render_generation: 0,
-            choices_generation: (0, 0),
-            bootstrap_token: Arc::new(AtomicU64::new(1)),
-            last_bootstrap: (0, 0),
-            bootstrap_identity: (0, 0),
-            diagnostic: "KWin private input method; manual controls only, ordinary inline completion unavailable",
-            pending_input: None,
-            finished_claim_valid: true,
-            #[cfg(test)]
-            forwarded: None,
-        })
-    }
-    pub fn connect(fd: OwnedFd, policy: ObservationPolicy) -> Result<Box<Self>> {
-        let mut w = Self::allocate_state(policy);
-        unsafe {
-            // Ownership is transferred even if libwayland allocation/connection fails. Never consult WAYLAND_DISPLAY.
-            w.display = wl_display_connect_to_fd(fd.into_raw_fd());
-            if w.display.is_null() {
-                bail!("Private KWin input-method connection unavailable");
-            }
-            w.xkb = xkb_context_new(0);
-            if w.xkb.is_null() {
-                bail!("XKB context unavailable");
-            }
-            w.registry = wl_proxy_marshal_flags(
-                w.display,
-                1,
-                &raw const wl_registry_interface,
-                1,
-                0,
-                ptr::null::<c_void>(),
-            );
-            w.listen(w.registry, REGISTRY)?;
-            if wl_display_roundtrip(w.display) < 0
-                || w.failed
-                || w.method.is_null()
-                || w.panel_proxy.is_null()
-                || w.compositor.is_null()
-                || w.shm.is_null()
-            {
-                bail!("KWin private input-method globals unavailable");
-            }
-            if wl_display_roundtrip(w.display) < 0 || w.failed {
-                bail!("KWin private input-method initialization failed");
-            }
-            w.surface = wl_proxy_marshal_flags(
-                w.compositor,
-                0,
-                &raw const wl_surface_interface,
-                wl_proxy_get_version(w.compositor),
-                0,
-                ptr::null::<c_void>(),
-            );
-            if w.surface.is_null() {
-                bail!("KWin input panel surface unavailable");
-            }
-            w.panel_surface = wl_proxy_marshal_flags(
-                w.panel_proxy,
-                0,
-                &PANEL_SURFACE,
-                1,
-                0,
-                ptr::null::<c_void>(),
-                w.surface,
-            );
-            if w.panel_surface.is_null() {
-                bail!("KWin private panel unavailable");
-            }
-            request0(w.panel_surface, 1);
-            w.flush()?;
-        }
-        Ok(w)
-    }
+impl WireState {
     unsafe fn listen(&mut self, proxy: Proxy, tag: usize) -> Result<()> {
         if proxy.is_null()
             || wl_proxy_add_dispatcher(
@@ -874,65 +758,6 @@ impl Wire {
             bail!("Private KWin output failed")
         }
     }
-    pub fn pump(&mut self) -> Result<()> {
-        if self.failed || self.stopped {
-            bail!("Private KWin connection is unavailable");
-        }
-        if self
-            .choices
-            .as_ref()
-            .is_some_and(|receipt| !self.choices_valid(receipt))
-        {
-            self.hide();
-            self.note(false);
-        }
-        if self.pending_input.as_ref().is_some_and(|p| {
-            p.valid
-                && !p.dispatched
-                && !p.valid(self.state.context_id, self.state.state(), Instant::now())
-        }) {
-            self.reject_pending();
-            self.hide();
-            self.note(true);
-        }
-        unsafe {
-            while wl_display_prepare_read(self.display) != 0 {
-                if wl_display_dispatch_pending(self.display) < 0 || self.failed {
-                    self.fail();
-                    bail!("Private KWin dispatch failed");
-                }
-            }
-            let mut poll = libc::pollfd {
-                fd: wl_display_get_fd(self.display),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let result = loop {
-                let r = libc::poll(&mut poll, 1, 0);
-                if r >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                    break r;
-                }
-            };
-            if result < 0 || poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-                wl_display_cancel_read(self.display);
-                self.fail();
-                bail!("Private KWin connection disconnected");
-            }
-            if poll.revents & libc::POLLIN != 0 {
-                if wl_display_read_events(self.display) < 0 {
-                    self.fail();
-                    bail!("Private KWin read failed");
-                }
-            } else {
-                wl_display_cancel_read(self.display);
-            }
-            if wl_display_dispatch_pending(self.display) < 0 || self.failed {
-                self.fail();
-                bail!("Private KWin dispatch failed");
-            }
-        }
-        self.flush()
-    }
     pub fn commit(&mut self, state: (u32, u32), text: &str) -> Result<bool> {
         if self.failed
             || self.stopped
@@ -1106,7 +931,7 @@ impl Wire {
             if pool.is_null() {
                 bail!("KWin SHM pool unavailable");
             }
-            let proxy = wl_proxy_marshal_flags(
+            let mut proxy = wl_proxy_marshal_flags(
                 pool,
                 0,
                 &raw const wl_buffer_interface,
@@ -1124,7 +949,7 @@ impl Wire {
                 bail!("KWin SHM buffer unavailable");
             }
             if let Err(error) = self.listen(proxy, BUFFER) {
-                wl_proxy_destroy(proxy);
+                destroy(&mut proxy, Some(0));
                 return Err(error);
             }
             self.buffers[slot] = Buffer {
@@ -1731,9 +1556,226 @@ impl Wire {
         }
     }
 }
-impl Drop for Wire {
+impl Drop for WireState {
     fn drop(&mut self) {
         self.close();
+    }
+}
+/// Owns the boxed protocol state and the `owner` pointer registered with every
+/// Wayland proxy dispatcher. All `WireState` access goes through `owner`, so no
+/// `&mut WireState` is ever live across a dispatching `wl_display_*` call.
+pub(super) struct Wire {
+    owner: *mut WireState,
+}
+impl Wire {
+    fn allocate_state(policy: ObservationPolicy) -> Box<Self> {
+        let mut state = ContextState::default();
+        state.generation = 1;
+        let owner = Box::into_raw(Box::new(WireState {
+            display: ptr::null_mut(),
+            registry: ptr::null_mut(),
+            compositor: ptr::null_mut(),
+            shm: ptr::null_mut(),
+            seat: ptr::null_mut(),
+            pointer: ptr::null_mut(),
+            method: ptr::null_mut(),
+            context: ptr::null_mut(),
+            panel_proxy: ptr::null_mut(),
+            panel_surface: ptr::null_mut(),
+            surface: ptr::null_mut(),
+            keyboard: ptr::null_mut(),
+            xkb: ptr::null_mut(),
+            keymap: ptr::null_mut(),
+            keys: ptr::null_mut(),
+            modifiers: 128,
+            ids: [0; 5],
+            buffers: Default::default(),
+            pairs: Default::default(),
+            state,
+            panel: Default::default(),
+            failed: false,
+            stopped: false,
+            wants_write: false,
+            visible: false,
+            pointer_inside: false,
+            pointer_xy: [0; 2],
+            policy,
+            callback: None,
+            enabled: true,
+            ui_callback: None,
+            input_callback: None,
+            revision: 0,
+            user_revision: 0,
+            timestamp: None,
+            app: String::new(),
+            domain: String::new(),
+            choices: None,
+            menu_generation: 0,
+            render_generation: 0,
+            choices_generation: (0, 0),
+            bootstrap_token: Arc::new(AtomicU64::new(1)),
+            last_bootstrap: (0, 0),
+            bootstrap_identity: (0, 0),
+            diagnostic: "KWin private input method; manual controls only, ordinary inline completion unavailable",
+            pending_input: None,
+            finished_claim_valid: true,
+            #[cfg(test)]
+            forwarded: None,
+        }));
+        Box::new(Self { owner })
+    }
+    pub fn connect(fd: OwnedFd, policy: ObservationPolicy) -> Result<Box<Self>> {
+        let w = Self::allocate_state(policy);
+        {
+            let s = unsafe { &mut *w.owner };
+            unsafe {
+                // Ownership is transferred even if libwayland allocation/connection fails. Never consult WAYLAND_DISPLAY.
+                s.display = wl_display_connect_to_fd(fd.into_raw_fd());
+                if s.display.is_null() {
+                    bail!("Private KWin input-method connection unavailable");
+                }
+                s.xkb = xkb_context_new(0);
+                if s.xkb.is_null() {
+                    bail!("XKB context unavailable");
+                }
+                s.registry = wl_proxy_marshal_flags(
+                    s.display,
+                    1,
+                    &raw const wl_registry_interface,
+                    1,
+                    0,
+                    ptr::null::<c_void>(),
+                );
+                s.listen(s.registry, REGISTRY)?;
+            }
+        }
+        unsafe {
+            // Roundtrips dispatch synchronously; only raw `owner` accesses may be live here.
+            if wl_display_roundtrip((*w.owner).display) < 0
+                || (*w.owner).failed
+                || (*w.owner).method.is_null()
+                || (*w.owner).panel_proxy.is_null()
+                || (*w.owner).compositor.is_null()
+                || (*w.owner).shm.is_null()
+            {
+                bail!("KWin private input-method globals unavailable");
+            }
+            if wl_display_roundtrip((*w.owner).display) < 0 || (*w.owner).failed {
+                bail!("KWin private input-method initialization failed");
+            }
+        }
+        let s = unsafe { &mut *w.owner };
+        unsafe {
+            s.surface = wl_proxy_marshal_flags(
+                s.compositor,
+                0,
+                &raw const wl_surface_interface,
+                wl_proxy_get_version(s.compositor),
+                0,
+                ptr::null::<c_void>(),
+            );
+            if s.surface.is_null() {
+                bail!("KWin input panel surface unavailable");
+            }
+            s.panel_surface = wl_proxy_marshal_flags(
+                s.panel_proxy,
+                0,
+                &PANEL_SURFACE,
+                1,
+                0,
+                ptr::null::<c_void>(),
+                s.surface,
+            );
+            if s.panel_surface.is_null() {
+                bail!("KWin private panel unavailable");
+            }
+            request0(s.panel_surface, 1);
+        }
+        s.flush()?;
+        Ok(w)
+    }
+    pub fn pump(&mut self) -> Result<()> {
+        if self.failed || self.stopped {
+            bail!("Private KWin connection is unavailable");
+        }
+        {
+            let s = unsafe { &mut *self.owner };
+            if s
+                .choices
+                .as_ref()
+                .is_some_and(|receipt| !s.choices_valid(receipt))
+            {
+                s.hide();
+                s.note(false);
+            }
+            if s.pending_input.as_ref().is_some_and(|p| {
+                p.valid
+                    && !p.dispatched
+                    && !p.valid(s.state.context_id, s.state.state(), Instant::now())
+            }) {
+                s.reject_pending();
+                s.hide();
+                s.note(true);
+            }
+        }
+        unsafe {
+            // Dispatching calls may re-enter `dispatch`; only raw `owner` accesses may be live here.
+            let display = (*self.owner).display;
+            while wl_display_prepare_read(display) != 0 {
+                if wl_display_dispatch_pending(display) < 0 || (*self.owner).failed {
+                    WireState::fail(&mut *self.owner);
+                    bail!("Private KWin dispatch failed");
+                }
+            }
+            let mut poll = libc::pollfd {
+                fd: wl_display_get_fd(display),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let result = loop {
+                let r = libc::poll(&mut poll, 1, 0);
+                if r >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                    break r;
+                }
+            };
+            if result < 0 || poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                wl_display_cancel_read(display);
+                WireState::fail(&mut *self.owner);
+                bail!("Private KWin connection disconnected");
+            }
+            if poll.revents & libc::POLLIN != 0 {
+                if wl_display_read_events(display) < 0 {
+                    WireState::fail(&mut *self.owner);
+                    bail!("Private KWin read failed");
+                }
+            } else {
+                wl_display_cancel_read(display);
+            }
+            if wl_display_dispatch_pending(display) < 0 || (*self.owner).failed {
+                WireState::fail(&mut *self.owner);
+                bail!("Private KWin dispatch failed");
+            }
+        }
+        WireState::flush(unsafe { &mut *self.owner })
+    }
+}
+impl std::ops::Deref for Wire {
+    type Target = WireState;
+    fn deref(&self) -> &WireState {
+        // SAFETY: `owner` is the live `WireState` allocation owned through `Box::into_raw`.
+        unsafe { &*self.owner }
+    }
+}
+impl std::ops::DerefMut for Wire {
+    fn deref_mut(&mut self) -> &mut WireState {
+        // SAFETY: `owner` is the live `WireState` allocation owned through `Box::into_raw`.
+        unsafe { &mut *self.owner }
+    }
+}
+impl Drop for Wire {
+    fn drop(&mut self) {
+        // SAFETY: `owner` came from `Box::into_raw` in `allocate_state` and is reclaimed exactly once.
+        unsafe { drop(Box::from_raw(self.owner)) };
     }
 }
 unsafe extern "C" fn dispatch(
@@ -1743,16 +1785,16 @@ unsafe extern "C" fn dispatch(
     _message: *const Message,
     args: *mut Argument,
 ) -> c_int {
-    let owner = wl_proxy_get_user_data(target).cast::<Wire>();
+    let owner = unsafe { wl_proxy_get_user_data(target) }.cast::<WireState>();
     if owner.is_null() {
         return -1;
     }
     // Destruction is never called from a consumer callback; only owner pump/stop may retire the Box.
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         (*owner).event(implementation as usize, target, opcode, args)
     }));
     if !matches!(result, Ok(Ok(()))) {
-        (*owner).fail();
+        unsafe { (*owner).fail() };
         return -1;
     }
     0

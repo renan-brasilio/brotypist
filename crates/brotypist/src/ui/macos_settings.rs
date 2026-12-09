@@ -794,6 +794,7 @@ impl Settings {
         });
         self.row(title, detail, Some(view));
     }
+    #[allow(clippy::too_many_arguments)]
     fn choice(
         &mut self,
         field: &str,
@@ -1080,6 +1081,12 @@ impl Settings {
             ],
         );
         self.section("Writing & Language");
+        self.toggle(
+            c,
+            "writing_review",
+            "Grammar & wording suggestions",
+            "After a typing pause, underline grammar errors in red and wording suggestions in green. Click an underline to review or apply the edit. Requires a compatible local GGUF model.",
+        );
         self.text("writing_language", "Default writing language",
             "Use auto to follow the surrounding writing. Or enter a language tag such as en, pt-BR or fr. A different language in your draft takes priority. Press Return to save.",
             &c.writing_language, false);
@@ -1578,11 +1585,10 @@ impl Settings {
         self.row(title, detail, Some(button));
     }
     pub(super) fn recording(&mut self, action: Option<&str>) {
-        if let Some(key) = action {
-            if let Some(button) = self.live.get(&format!("inklow.shortcuts.{key}")) {
+        if let Some(key) = action
+            && let Some(button) = self.live.get(&format!("inklow.shortcuts.{key}")) {
                 set_title(button, "Type shortcut…");
             }
-        }
     }
     fn battery(&mut self, c: &Config, inventory: &Value) {
         let slot = self.kit.view(rect(0., 0., 550., 84.));
@@ -2211,12 +2217,11 @@ impl Settings {
                         let _: bool = msg_send![&**button,scrollRectToVisible:bounds];
                     }
                 }
-                if selected {
-                    if let Some(background) = &self.sidebar_selection {
+                if selected
+                    && let Some(background) = &self.sidebar_selection {
                         let bounds: NSRect = msg_send![&**button, frame];
                         frame(background, &bounds);
                     }
-                }
             }
         }
         if let Some(material) = &self.sidebar_material {
@@ -2477,12 +2482,11 @@ impl Settings {
         Ok(())
     }
     fn set_live(&self, key: &str, value: &str) {
-        if let Some(view) = self.live.get(key) {
-            if string(view) != value {
+        if let Some(view) = self.live.get(key)
+            && string(view) != value {
                 set_string(view, value);
                 self.layout_dirty.set(true);
             }
-        }
     }
     fn refresh_setup(&self, c: &Config, status: &Value, inventory: &Value) {
         let mut required = 0;
@@ -3154,6 +3158,13 @@ fn sidebar_symbol(button: &AnyObject, pane: &str) {
         // Preserve symbol layers: a one-color palette paints the smile's cutouts solid white.
         let config: *mut AnyObject = msg_send![AnyClass::get(c"NSImageSymbolConfiguration").unwrap(),configurationWithHierarchicalColor:white];
         let symbol: *mut AnyObject = msg_send![symbol,imageWithSymbolConfiguration:config];
+        if symbol.is_null() {
+            return;
+        }
+        let size: NSSize = msg_send![symbol, size];
+        if !size.width.is_finite() || !size.height.is_finite() || size.width <= 0. || size.height <= 0. {
+            return;
+        }
         let raw: *mut AnyObject = msg_send![image_class, alloc];
         // A 20pt tile in a row-height canvas keeps icon and title aligned while
         // retaining NSButton's full-row hit target, keyboard focus and AXPress.
@@ -3165,7 +3176,6 @@ fn sidebar_symbol(button: &AnyObject, pane: &str) {
         let _: () = msg_send![color, setFill];
         let path: *mut AnyObject = msg_send![AnyClass::get(c"NSBezierPath").unwrap(),bezierPathWithRoundedRect:rect(8.,6.,20.,20.),xRadius:5.0f64,yRadius:5.0f64];
         let _: () = msg_send![path, fill];
-        let size: NSSize = msg_send![symbol, size];
         let scale = (14. / size.width).min(14. / size.height);
         let width = size.width * scale;
         let height = size.height * scale;

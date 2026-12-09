@@ -52,7 +52,7 @@ impl MetadataObservation {
         unsafe extern "system" fn changed(
             hook: HWINEVENTHOOK,
             event: u32,
-            _window: HWND,
+            window: HWND,
             _object: i32,
             _child: i32,
             _thread: u32,
@@ -67,12 +67,26 @@ impl MetadataObservation {
                         .and_then(|(_, shared)| shared.upgrade())
                 });
                 if let Some(shared) = shared {
-                    // Invalidation only: no UIA/text read, PID-derived field
-                    // authority, or user-input timestamp for geometry changes.
-                    shared.note(matches!(
-                        event,
-                        EVENT_SYSTEM_FOREGROUND | EVENT_OBJECT_FOCUS
-                    ));
+                    // Only the tracked foreground surface (or its process)
+                    // may invalidate; background animations and tooltips must
+                    // not flood note(false). Foreground transitions always pass.
+                    let relevant = event == EVENT_SYSTEM_FOREGROUND
+                        || shared.published.try_lock().is_ok_and(|state| {
+                            (state.foreground != 0 && window.0 as usize == state.foreground)
+                                || (state.foreground_pid != 0 && unsafe {
+                                    let mut pid = 0u32;
+                                    GetWindowThreadProcessId(window, Some(&mut pid));
+                                    pid == state.foreground_pid
+                                })
+                        });
+                    if relevant {
+                        // Invalidation only: no UIA/text read, PID-derived field
+                        // authority, or user-input timestamp for geometry changes.
+                        shared.note(matches!(
+                            event,
+                            EVENT_SYSTEM_FOREGROUND | EVENT_OBJECT_FOCUS
+                        ));
+                    }
                 }
             }));
         }
@@ -146,11 +160,24 @@ impl Drop for Apartment {
         }
     }
 }
+thread_local! {
+    // One STA apartment and UIA client per calling thread, created once and
+    // released with the thread instead of per call. Field order drops the
+    // client before CoUninitialize runs.
+    static AUTOMATION: std::cell::RefCell<Option<(IUIAutomation, Apartment)>> =
+        const { std::cell::RefCell::new(None) };
+}
 fn automation<T>(operation: impl FnOnce(&IUIAutomation) -> Result<T>) -> Result<T> {
-    let _apartment = Apartment::enter()?;
-    let client: IUIAutomation =
-        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)? };
-    operation(&client)
+    AUTOMATION.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            let apartment = Apartment::enter()?;
+            let client: IUIAutomation =
+                unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)? };
+            *slot = Some((client, apartment));
+        }
+        operation(&slot.as_ref().expect("automation client").0)
+    })
 }
 struct Handle(HANDLE);
 impl Drop for Handle {
@@ -441,12 +468,15 @@ impl WindowsBridge {
             _apartment_owner: PhantomData,
         }
     }
-    fn publish(&self, app: &str, window: HWND) {
+    fn publish(&self, app: &str, window: HWND, pid: u32) {
         let changed = if let Ok(mut published) = self.shared.published.lock() {
-            let changed = published.app != app || published.foreground != window.0 as usize;
+            let changed = published.app != app
+                || published.foreground != window.0 as usize
+                || published.foreground_pid != pid;
             if changed {
                 published.app = app.into();
                 published.foreground = window.0 as usize;
+                published.foreground_pid = pid;
             }
             changed
         } else {
@@ -471,7 +501,7 @@ impl WindowsBridge {
             let Some(focus) = focus()? else {
                 return Ok(None);
             };
-            self.publish(&focus.app, focus.window);
+            self.publish(&focus.app, focus.window, focus.pid);
             if !self.policy.allowed(&focus.app, "", &[], false) || !integrity_allowed(focus.pid)? {
                 return Ok(None);
             }
@@ -888,11 +918,11 @@ impl NativeBridge for WindowsBridge {
             let mut pid = 0;
             GetWindowThreadProcessId(window, Some(&mut pid));
             if pid == 0 || pid == GetCurrentProcessId() {
-                self.publish("", HWND::default());
+                self.publish("", HWND::default(), 0);
                 return Ok(None);
             }
             let executable = process_name(pid)?;
-            self.publish(&executable, window);
+            self.publish(&executable, window, pid);
             Ok(Some(Foreground {
                 app_id: executable.clone(),
                 executable,
@@ -1105,7 +1135,7 @@ impl NativeBridge for WindowsBridge {
             .ok()
             .map(|value| value.clone())
             .unwrap_or_default();
-        serde_json::json!({"platform":"windows", "message":self.diagnostic, "hook_diagnostic":hook_diagnostic, "hook_running":self.hook.is_some(), "stopped":self.stopped, "domain_observable":false, "native_edit":true, "uia_existing_selection_only":true, "shortcut_claim_timeout_ms":500, "publication":"held"})
+        serde_json::json!({"platform":"windows", "message":self.diagnostic, "hook_diagnostic":hook_diagnostic, "hook_running":self.hook.is_some(), "stopped":self.stopped, "domain_observable":false, "native_edit":true, "uia_existing_selection_only":true, "shortcut_claim_timeout_ms":100, "publication":"held"})
     }
     fn stop(&mut self) -> Result<()> {
         self.stopped = true;

@@ -8,6 +8,7 @@ use crate::{
 use anyhow::{Result, anyhow, bail};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
     sync::{
         Arc, Mutex,
         mpsc::{self, Receiver, Sender},
@@ -381,15 +382,48 @@ fn run(
     let mut app = String::new();
     let mut pending = Pending::default();
     let result: Result<()> = (|| {
+        // A forwarder writes one wake byte per queued command so poll() can
+        // multiplex the X11 socket and the command channel without a timed
+        // recv; a grabbed key is never frozen by a polling timeout.
+        let mut pipe = [0 as libc::c_int; 2];
+        if unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let wake_read = unsafe { OwnedFd::from_raw_fd(pipe[0]) };
+        let wake_write = unsafe { OwnedFd::from_raw_fd(pipe[1]) };
+        let (forward, queued) = mpsc::channel();
+        thread::Builder::new()
+            .name("brotypist-x11-commands".into())
+            .spawn(move || {
+                let mut wake = wake_write;
+                while let Ok(command) = rx.recv() {
+                    if forward.send(command).is_err() {
+                        break;
+                    }
+                    // The owner drains the pipe before every poll, so the
+                    // command is already queued when the wake is observed.
+                    unsafe {
+                        libc::write(wake.as_raw_fd(), [1u8].as_ptr().cast(), 1);
+                    }
+                }
+            })?;
+        let x11_fd = connection.stream().as_raw_fd();
         loop {
-            let command = match rx.recv_timeout(Duration::from_millis(8)) {
-                Ok(c) => Some(c),
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            };
-            if let Some(command) = command {
+            let mut halt = false;
+            loop {
+                let command = match queued.try_recv() {
+                    Ok(command) => command,
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        halt = true;
+                        break;
+                    }
+                };
                 match command {
-                    Command::Stop => break,
+                    Command::Stop => {
+                        halt = true;
+                        break;
+                    }
                     Command::Configure(next) => {
                         policy = ObservationPolicy::new(&next)?;
                         config = next;
@@ -406,6 +440,9 @@ fn run(
                         let _ = reply.send(active || !accepted);
                     }
                 }
+            }
+            if halt {
+                break;
             }
             if dirty {
                 thaw(connection, &mut pending, false, &input)?;
@@ -469,6 +506,7 @@ fn run(
                 status.lock().unwrap_or_else(|e| e.into_inner()).message =
                 "Controller did not resolve input; original key replayed and interception disabled"
                     .into();
+                continue;
             }
             while let Some(event) = connection.poll_for_event()? {
                 match event {
@@ -502,6 +540,54 @@ fn run(
                         );
                     }
                     _ => {}
+                }
+            }
+            // Block until the X11 socket or a queued command wakes us; the
+            // timeout only bounds the pending-grab replay deadline.
+            let timeout = pending
+                .since
+                .map(|since| {
+                    since
+                        .checked_add(Duration::from_secs(1))
+                        .map(|deadline| {
+                            deadline
+                                .saturating_duration_since(Instant::now())
+                                .as_millis()
+                                .min(i32::MAX as u128) as i32
+                        })
+                        .unwrap_or(0)
+                })
+                .unwrap_or(-1);
+            let mut watched = [
+                libc::pollfd {
+                    fd: x11_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake_read.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let ready = loop {
+                let r = unsafe { libc::poll(watched.as_mut_ptr(), 2, timeout) };
+                if r >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                    break r;
+                }
+            };
+            if ready < 0 {
+                bail!("X11 event poll failed");
+            }
+            if watched[1].revents & libc::POLLIN != 0 {
+                unsafe {
+                    let mut drain = [0u8; 256];
+                    while libc::read(
+                        wake_read.as_raw_fd(),
+                        drain.as_mut_ptr().cast(),
+                        drain.len(),
+                    ) > 0
+                    {}
                 }
             }
         }

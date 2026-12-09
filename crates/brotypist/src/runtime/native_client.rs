@@ -21,8 +21,8 @@ struct Plan {
 }
 enum Authorized {
     Completion {
-        word: Option<Plan>,
-        all: Option<Plan>,
+        word: Option<Box<Plan>>,
+        all: Option<Box<Plan>>,
     },
     Correction(String),
     Choices {
@@ -43,8 +43,8 @@ impl Authorized {
     }
     fn take(self, action: &Action) -> Option<Plan> {
         match (self, action) {
-            (Self::Completion { word, .. }, Action::Word) => word,
-            (Self::Completion { all, .. }, Action::All) => all,
+            (Self::Completion { word, .. }, Action::Word) => word.map(|plan| *plan),
+            (Self::Completion { all, .. }, Action::All) => all.map(|plan| *plan),
             (Self::Correction(text), Action::Word | Action::All) => Some(Plan {
                 text,
                 remainder: None,
@@ -308,7 +308,10 @@ impl Engine {
                         if word.is_none() && all.is_none() {
                             None
                         } else {
-                            Some(Authorized::Completion { word, all })
+                            Some(Authorized::Completion {
+                                word: word.map(Box::new),
+                                all: all.map(Box::new),
+                            })
                         }
                     }
                     "correction" if receipt.text == text && !text.is_empty() => {
@@ -335,7 +338,16 @@ impl Engine {
             authorized.filter(|_| self.presentation_is_current(key, authority, revision, mode))
         else {
             self.disarm();
-            let _ = self.bridge.as_mut().unwrap().hide_native();
+            if let Some(bridge) = self.bridge.as_mut() {
+                let _ = bridge.hide_native();
+            }
+            return Ok(false);
+        };
+        let Some(choices) = choices else {
+            self.disarm();
+            if let Some(bridge) = self.bridge.as_mut() {
+                let _ = bridge.hide_native();
+            }
             return Ok(false);
         };
         let claim = Arc::new(Claim {
@@ -348,7 +360,7 @@ impl Engine {
                 NativeHostPresentation::Preedit(receipt) => receipt.text.clone(),
                 NativeHostPresentation::Choices(receipt) => receipt.values.join("\n"),
             },
-            choices: choices.unwrap(),
+            choices,
             evidence: match &presentation {
                 NativeHostPresentation::Preedit(receipt) => {
                     PresentationEvidence::NativePreedit(receipt.clone())
@@ -377,25 +389,27 @@ impl Engine {
                 PresentationLane::Chooser as usize
             }],
         });
-        let (word_text, all_text) = self
+        let Some((word_text, all_text)) = self
             .native_client
             .offers
             .back()
-            .unwrap()
-            .authorized
-            .insertions();
-        let armed = self
-            .bridge
-            .as_mut()
-            .unwrap()
-            .arm_client_offer(&NativeClientAcceptance {
+            .map(|offer| offer.authorized.insertions())
+        else {
+            return Ok(false);
+        };
+        let armed = match self.bridge.as_mut() {
+            Some(bridge) => bridge.arm_client_offer(&NativeClientAcceptance {
                 presentation: &presentation,
                 word_text,
                 all_text,
-            });
+            }),
+            None => Ok(false),
+        };
         if !matches!(armed, Ok(true)) {
             self.disarm();
-            let _ = self.bridge.as_mut().unwrap().hide_native();
+            if let Some(bridge) = self.bridge.as_mut() {
+                let _ = bridge.hide_native();
+            }
             return Ok(false);
         }
         self.claims.retain(|current| current.mode != mode);

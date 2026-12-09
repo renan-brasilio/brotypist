@@ -1,8 +1,8 @@
 [package]
 name = "xtask"
 version = "0.6.4"
-edition = "2024"
-rust-version = "1.99"
+edition.workspace = true
+rust-version.workspace = true
 publish = false
 default-run = "xtask"
 

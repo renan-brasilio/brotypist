@@ -96,17 +96,15 @@ pub fn length_profile(length: &str) -> (u32, u32) {
     match length {
         "word" => (8, 1),
         "short" => (16, 2),
-        "medium" => (32, 4),
         "long" => (64, 8),
-        _ => panic!("unknown completion length: {length}"),
+        _ => (32, 4),
     }
 }
 pub fn shorter_length(length: &str) -> String {
     match length {
         "long" => "medium",
-        "medium" | "short" => "short",
         "word" => "word",
-        _ => panic!("unknown completion length: {length}"),
+        _ => "short",
     }
     .into()
 }
@@ -233,9 +231,8 @@ fn preferred(glyph: &str, config: &Config) -> Vec<String> {
         .checked_add(0x1f3fa)
         .and_then(char::from_u32)
         .filter(|_| config.emoji_skin_tone != 0)
-    {
-        if let Some(available) = CATALOGUE.variants.get(&neutral_key(&glyph)) {
-            if let Some(toned) = available.iter().find(|value| {
+        && let Some(available) = CATALOGUE.variants.get(&neutral_key(&glyph))
+            && let Some(toned) = available.iter().find(|value| {
                 value.contains(modifier)
                     && value.chars().filter(|&c| tone(c)).all(|c| c == modifier)
             }) {
@@ -245,8 +242,6 @@ fn preferred(glyph: &str, config: &Config) -> Vec<String> {
                     vec![toned.clone()]
                 };
             }
-        }
-    }
     vec![glyph]
 }
 pub fn emoji_choices(prefix: &str, config: &Config) -> Option<(String, Vec<String>)> {
@@ -255,11 +250,10 @@ pub fn emoji_choices(prefix: &str, config: &Config) -> Option<(String, Vec<Strin
     }
     if config.emoticons_enabled {
         for &(typed, glyph) in EMOTICONS {
-            if let Some(before) = prefix.strip_suffix(typed) {
-                if before.is_empty() || before.chars().next_back().is_some_and(is_space) {
+            if let Some(before) = prefix.strip_suffix(typed)
+                && (before.is_empty() || before.chars().next_back().is_some_and(is_space)) {
                     return Some((typed.into(), preferred(glyph, config)));
                 }
-            }
         }
     }
     let typed = prefix.rsplit(is_space).next()?;

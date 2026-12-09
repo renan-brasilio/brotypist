@@ -254,30 +254,32 @@ impl Drop for Transfer {
 }
 struct Reply {
     accepting: AtomicBool,
+    deadline: Instant,
     value: Mutex<Option<Transfer>>,
 }
 impl Reply {
     fn new() -> Arc<Self> {
-        let reply = Arc::new(Self {
+        Arc::new(Self {
             accepting: AtomicBool::new(true),
+            deadline: Instant::now() + TIMEOUT,
             value: Mutex::new(None),
-        });
-        let expiry = Arc::downgrade(&reply);
-        std::thread::spawn(move || {
-            std::thread::sleep(TIMEOUT);
-            if let Some(reply) = expiry.upgrade() {
-                reply.cancel()
-            }
-        });
-        reply
+        })
     }
     fn put(&self, value: Transfer) {
+        if Instant::now() >= self.deadline {
+            self.cancel();
+            return;
+        }
         let mut slot = self.value.lock().unwrap_or_else(|e| e.into_inner());
         if self.accepting.load(Ordering::Acquire) {
             *slot = Some(value)
         }
     }
     fn take(&self) -> Option<Transfer> {
+        if Instant::now() >= self.deadline {
+            self.cancel();
+            return None;
+        }
         self.value.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
     fn cancel(&self) {
@@ -354,6 +356,9 @@ impl Capture {
         }))
     }
     fn poll(&mut self) -> Result<Option<Shot>> {
+        objc2::rc::autoreleasepool(|_| self.poll_inner())
+    }
+    fn poll_inner(&mut self) -> Result<Option<Shot>> {
         if Instant::now() >= self.deadline {
             self.cancel();
             return Err(anyhow!("capture-timeout"));
@@ -558,6 +563,9 @@ struct Observation {
     rect: Rect,
 }
 fn recognize(shot: &Shot) -> Result<Vec<Observation>> {
+    objc2::rc::autoreleasepool(|_| recognize_inner(shot))
+}
+fn recognize_inner(shot: &Shot) -> Result<Vec<Observation>> {
     unsafe {
         let class =
             AnyClass::get(c"VNImageRequestHandler").ok_or_else(|| anyhow!("vision-unavailable"))?;
@@ -1435,7 +1443,7 @@ fn uniform(pixels: &Pixels, indexes: &[usize], minimum: usize, deviation: f64) -
         return None;
     }
     let mut rgb = [0.0; 3];
-    for channel in 0..3 {
+    for (channel, value) in rgb.iter_mut().enumerate() {
         let mean = indexes
             .iter()
             .map(|i| pixels.rgba[i * 4 + channel] as f64)
@@ -1449,7 +1457,7 @@ fn uniform(pixels: &Pixels, indexes: &[usize], minimum: usize, deviation: f64) -
         if variance.sqrt() > deviation {
             return None;
         }
-        rgb[channel] = (mean / 255.0 * 10000.0).round() / 10000.0;
+        *value = (mean / 255.0 * 10000.0).round() / 10000.0;
     }
     Some(rgb)
 }
@@ -1587,7 +1595,7 @@ fn match_pixels(pixels: &Pixels, line: &Line, options: &[(FontSpec, f64)]) -> Op
     }
     let luminance: Vec<u8> = pixels
         .rgba
-        .chunks_exact(4)
+        .as_chunks::<4>().0.iter()
         .map(|p| ((54 * p[0] as u32 + 183 * p[1] as u32 + 19 * p[2] as u32) >> 8) as u8)
         .collect();
     let mut histogram = [0usize; 256];
@@ -1599,7 +1607,7 @@ fn match_pixels(pixels: &Pixels, line: &Line, options: &[(FontSpec, f64)]) -> Op
         .iter()
         .position(|count| {
             seen += count;
-            seen >= (luminance.len() + 1) / 2
+            seen >= luminance.len().div_ceil(2)
         })
         .unwrap_or(255) as u8;
     let ink: Vec<_> = luminance
@@ -1859,6 +1867,7 @@ struct StyleWork {
 fn expire_style_work(work: &Arc<Mutex<Option<StyleWork>>>) {
     *work.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
+#[derive(Default)]
 pub struct VisionBridge {
     enabled: bool,
     epoch: u64,
@@ -1866,18 +1875,6 @@ pub struct VisionBridge {
     styles: VecDeque<(String, Style)>,
     rejected: VecDeque<(String, Instant)>,
     last_capture: Option<Instant>,
-}
-impl Default for VisionBridge {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            epoch: 0,
-            job: None,
-            styles: VecDeque::new(),
-            rejected: VecDeque::new(),
-            last_capture: None,
-        }
-    }
 }
 impl VisionBridge {
     pub fn new() -> Self {
@@ -1949,8 +1946,8 @@ impl VisionBridge {
         }
         if let Some(mut job) = self.job.take() {
             let work = job.work.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(work) = work {
-                if job.epoch == self.epoch
+            if let Some(work) = work
+                && job.epoch == self.epoch
                     && job.binding == snapshot_binding(snapshot)
                     && work.line.line_key == line.line_key
                     && Instant::now() < work.deadline
@@ -2028,7 +2025,6 @@ impl VisionBridge {
                         Err(_) => self.reject(&line, 3),
                     }
                 }
-            }
         }
         if self
             .rejected

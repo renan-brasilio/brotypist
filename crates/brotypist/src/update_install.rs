@@ -479,6 +479,73 @@ fn target_policy(bundle: &Path, platform: &str, isolated: Option<&Path>) -> Resu
     binary_architecture(&exe, platform)?;
     Ok(identity)
 }
+/// Inspect sibling private `.brotypist-update-*` transaction directories beside
+/// `bundle` for an interrupted update whose rollback is pending or failed.
+/// Returns a user-facing diagnostic notice for the most recent matching receipt
+/// without mutating any files on disk.
+pub fn inspect_interrupted_update(bundle: &Path) -> Option<String> {
+    let parent = bundle.parent()?;
+    if no_symlink_components(parent).is_err() {
+        return None;
+    }
+    let entries = fs::read_dir(parent).ok()?;
+    let mut latest: Option<(std::time::SystemTime, String)> = None;
+    for entry in entries.take(512).flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(".brotypist-update-") {
+            continue;
+        }
+        let dir = entry.path();
+        if require_private_directory(&dir).is_err() {
+            continue;
+        }
+        let tx_path = dir.join("transaction.json");
+        let Ok(bytes) = read_file(&tx_path, 4096, true) else {
+            continue;
+        };
+        let Ok(json) = updates::strict_json(&bytes) else {
+            continue;
+        };
+        let Ok(tx) = serde_json::from_value::<TransactionReceipt>(json) else {
+            continue;
+        };
+        if tx.schema != 1
+            || tx.application != APP_ID
+            || !matches!(tx.status.as_str(), "rollback_pending" | "rollback_failed")
+        {
+            continue;
+        }
+        // Only attribute an interrupted transaction to this exact bundle copy.
+        let req_path = dir.join("request.json");
+        if let Ok(r) = request(&req_path)
+            && r.destination != bundle
+        {
+            continue;
+        }
+        let modified = fs::metadata(&tx_path)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        let notice = if tx.status == "rollback_pending" {
+            format!(
+                "A previous update to {} did not finish rolling back cleanly. Both builds were retained beside the application.",
+                tx.version
+            )
+        } else {
+            format!(
+                "A previous update to {} could not roll back automatically. The previous build is retained beside the application.",
+                tx.version
+            )
+        };
+        if latest.as_ref().is_none_or(|(prev, _)| modified >= *prev) {
+            latest = Some((modified, notice));
+        }
+    }
+    latest.map(|(_, notice)| notice)
+}
+
 pub fn detect_installation() -> Installation {
     let held = |path, kind: &str, reason: &str| Installation {
         path,
@@ -603,7 +670,10 @@ impl Handoff {
             // Retain a noninheritable writer until actual process exit. Dropping
             // the service/UI handle cannot turn approval into false parent exit.
             let fd = self.writer.take().unwrap().into_raw_fd();
-            COMMITTED_WRITERS.lock().unwrap().push(fd);
+            COMMITTED_WRITERS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(fd);
             self.committed = true;
             Ok(())
         }
@@ -615,6 +685,18 @@ impl Handoff {
             #[cfg(unix)]
             {
                 self.writer.take();
+            }
+            let deadline = Instant::now() + Duration::from_millis(250);
+            loop {
+                match self.process.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) if Instant::now() >= deadline => {
+                        let _ = self.process.kill();
+                        let _ = self.process.wait();
+                        break;
+                    }
+                    Ok(None) => thread::sleep(Duration::from_millis(10)),
+                }
             }
         }
     }
@@ -697,9 +779,11 @@ pub fn spawn_installer(
         let source_helper = bundled_helper(bundle, native())?;
         // Authenticate the installed bundle's nested helper before executing
         // its private copy; the standalone binary has no llama runtime closure.
-        if native() == "darwin" {
-            signing_identity(bundle)?;
-        }
+        let bundle_signing = if native() == "darwin" {
+            Some(signing_identity(bundle)?)
+        } else {
+            None
+        };
         let root = tempfile::Builder::new()
             .prefix(".brotypist-update-")
             .permissions(fs::Permissions::from_mode(0o700))
@@ -720,13 +804,8 @@ pub fn spawn_installer(
         copy_private(&source_helper, &helper, 128 * 1024 * 1024)?;
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o700))?;
         binary_architecture(&helper, native())?;
-        if native() == "darwin" {
-            run_output(
-                Command::new("/usr/bin/codesign")
-                    .args(["--verify", "--strict"])
-                    .arg(&helper),
-                Duration::from_secs(60),
-            )?;
+        if let Some(expected) = &bundle_signing {
+            verify_helper_signing(&helper, expected)?;
         }
         let release = updates::verify_manifest(
             &read_file(&root.path().join("manifest.json"), MAX_MANIFEST_BYTES, true)?,
@@ -1170,7 +1249,7 @@ fn preflight_tar_stream(archive: &Path) -> Result<()> {
         );
         let size = entry.header().size()?;
         check_limit(&mut total, size, index + 1)?;
-        if [b'L', b'K', b'x', b'g'].contains(&kind) {
+        if b"LKxg".contains(&kind) {
             ensure!(
                 size <= 64 * 1024,
                 "Archive extension metadata exceeds its limit."
@@ -1183,7 +1262,7 @@ fn preflight_tar_stream(archive: &Path) -> Result<()> {
                 metadata.len() as u64 == size,
                 "Truncated archive extension metadata."
             );
-            if [b'x', b'g'].contains(&kind) {
+            if b"xg".contains(&kind) {
                 ensure!(
                     !metadata
                         .windows(b"GNU.sparse".len())
@@ -1196,7 +1275,7 @@ fn preflight_tar_stream(archive: &Path) -> Result<()> {
             }
         } else {
             ensure!(
-                ![b'5', b'2'].contains(&kind) || size == 0,
+                !b"52".contains(&kind) || size == 0,
                 "Directory or link archive entry has unexpected payload."
             );
             let count = std::io::copy(&mut (&mut entry).take(size + 1), &mut std::io::sink())?;
@@ -1427,6 +1506,35 @@ fn bundle_plist(bundle: &Path) -> Result<plist::Dictionary> {
         .into_dictionary()
         .context("Invalid native bundle metadata.")
 }
+fn verify_helper_signing(helper: &Path, expected: &SigningIdentity) -> Result<()> {
+    run_output(
+        Command::new("/usr/bin/codesign")
+            .args(["--verify", "--strict"])
+            .arg(helper),
+        Duration::from_secs(60),
+    )?;
+    let bytes = run_output(
+        Command::new("/usr/bin/codesign")
+            .args(["--display", "--verbose=4"])
+            .arg(helper),
+        Duration::from_secs(30),
+    )?;
+    let text = std::str::from_utf8(&bytes)?;
+    let fields = |prefix: &str| {
+        text.lines()
+            .filter_map(|l| l.strip_prefix(prefix))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let teams = fields("TeamIdentifier=");
+    let authorities = fields("Authority=");
+    ensure!(
+        teams.len() == 1 && teams[0] == expected.team && authorities == expected.authorities,
+        "Update helper signing identity does not match the installed application."
+    );
+    Ok(())
+}
+
 fn signing_identity(bundle: &Path) -> Result<SigningIdentity> {
     ensure!(
         native() == "darwin",
@@ -1881,22 +1989,32 @@ pub fn startup_guard() -> Result<Option<StartupGuard>> {
         return Ok(None);
     }
     let path = PathBuf::from(path.context("Missing startup receipt token.")?);
-    let nonce = nonce
-        .context("Missing startup nonce.")?
-        .into_string()
-        .map_err(|_| anyhow!("Invalid startup nonce encoding."))?;
     ensure!(
         path.file_name().and_then(|s| s.to_str()) == Some("startup.json"),
         "Invalid startup receipt basename."
     );
+    let root = path
+        .parent()
+        .context("Missing startup transaction parent.")?;
+    let nonce = match nonce {
+        Some(value) => value
+            .into_string()
+            .map_err(|_| anyhow!("Invalid startup nonce encoding."))?,
+        None => {
+            // macOS relaunches omit HEALTH_NONCE from /usr/bin/open --env argv so
+            // the 256-bit secret never appears in public process arguments; read it
+            // from the private 0600 request.json inside the 0700 transaction root.
+            require_private_directory(root)?;
+            request(&root.join("request.json"))?.nonce
+        }
+    };
     let context = enroll_startup(
-        path.parent()
-            .context("Missing startup transaction parent.")?,
+        root,
         &nonce,
         &std::env::current_exe()?,
         updates::verify_manifest,
     )?;
-    let mut slot = STARTUP_CONTEXT.lock().unwrap();
+    let mut slot = STARTUP_CONTEXT.lock().unwrap_or_else(|e| e.into_inner());
     ensure!(slot.is_none(), "Update startup gate was already entered.");
     *slot = Some(context.clone());
     drop(slot);
@@ -1924,7 +2042,11 @@ fn start_cancellation_watcher(watcher: Arc<StartupContext>) -> Result<()> {
 /// Native GUI calls only after its first actual main-loop iteration. Launcher
 /// success and CLI initialization are not health. Publication is exclusive.
 pub fn acknowledge_startup() -> Result<bool> {
-    let Some(context) = STARTUP_CONTEXT.lock().unwrap().clone() else {
+    let Some(context) = STARTUP_CONTEXT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    else {
         return Ok(false);
     };
     Ok(acknowledge_context(&context, updates::verify_manifest).unwrap_or(false))
@@ -2077,24 +2199,21 @@ fn launch(bundle: &Path, platform: &str, transaction: Option<(&Path, &Request)>)
             .env(HEALTH_PATH, root.join("startup.json"))
             .env(HEALTH_NONCE, &r.nonce);
         if platform == "darwin" {
-            for (key, value) in [
-                (
-                    HEALTH_PATH,
-                    root.join("startup.json").to_string_lossy().into_owned(),
-                ),
-                (HEALTH_NONCE, r.nonce.clone()),
-            ] {
-                command.arg("--env").arg(format!("{key}={value}"));
-            }
+            // Pass only the receipt path through /usr/bin/open --env; never expose
+            // the 256-bit secret nonce in process argv. startup_guard reads it from
+            // the private 0600 request.json inside the 0700 transaction directory.
+            command.arg("--env").arg(format!(
+                "{HEALTH_PATH}={}",
+                root.join("startup.json").to_string_lossy()
+            ));
         }
     }
-    if platform == "darwin" {
-        if let Some(home) = std::env::var_os("INKLOW_HOME") {
+    if platform == "darwin"
+        && let Some(home) = std::env::var_os("INKLOW_HOME") {
             command
                 .arg("--env")
                 .arg(format!("INKLOW_HOME={}", home.to_string_lossy()));
         }
-    }
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -2175,23 +2294,27 @@ fn run_installer(path: &Path, approval: OwnedFd) -> Result<i32> {
         Ok(())
     })();
     let result = match outcome {
-        Ok(()) => Ok(0),
+        Ok(()) => {
+            // Remove the staged previous application copy once the replacement is
+            // confirmed healthy while keeping the small transaction.json provenance.
+            if stage.exists() {
+                let _ = fs::remove_dir_all(&stage);
+            }
+            Ok(0)
+        }
         Err(_) if exchanged => {
             let previous = candidate.as_ref().unwrap();
-            match cancel_and_wait(root, &r, previous, STOP_TIMEOUT) {
-                Err(e) => {
-                    receipt(
-                        root,
-                        &r,
-                        "rollback_pending",
-                        Some(previous),
-                        Some(
-                            "Replacement exit is unconfirmed. Both complete builds were retained; automatic rollback was not attempted.",
-                        ),
-                    )?;
-                    return Err(e);
-                }
-                Ok(()) => {}
+            if let Err(e) = cancel_and_wait(root, &r, previous, STOP_TIMEOUT) {
+                receipt(
+                    root,
+                    &r,
+                    "rollback_pending",
+                    Some(previous),
+                    Some(
+                        "Replacement exit is unconfirmed. Both complete builds were retained; automatic rollback was not attempted.",
+                    ),
+                )?;
+                return Err(e);
             }
             if atomic_exchange(previous, &r.destination).is_err() {
                 receipt(root, &r, "rollback_failed", Some(previous), None)?;
@@ -3642,5 +3765,37 @@ finally:
         );
         preserve_quarantine(&source, &dest).unwrap();
         assert_eq!(query(&dest), value);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspect_interrupted_update_reports_pending_or_failed_rollback_for_matching_bundle() {
+        let f = fixture();
+        assert!(inspect_interrupted_update(&f.destination).is_none());
+
+        // Healthy or rolled-back transactions must not trigger an interrupted notice.
+        receipt(&f.root, &f.request, "healthy", None, None).unwrap();
+        assert!(inspect_interrupted_update(&f.destination).is_none());
+        receipt(&f.root, &f.request, "rolled_back", None, None).unwrap();
+        assert!(inspect_interrupted_update(&f.destination).is_none());
+
+        // Matching rollback_pending receipt is reported.
+        receipt(&f.root, &f.request, "rollback_pending", None, None).unwrap();
+        let pending = inspect_interrupted_update(&f.destination).expect("pending notice");
+        assert!(pending.contains("did not finish rolling back"));
+
+        // Matching rollback_failed receipt is reported.
+        receipt(&f.root, &f.request, "rollback_failed", None, None).unwrap();
+        let failed = inspect_interrupted_update(&f.destination).expect("failed notice");
+        assert!(failed.contains("could not roll back automatically"));
+
+        // Receipt for a different bundle copy is ignored.
+        let other = f.destination.parent().unwrap().join("Other.app");
+        assert!(inspect_interrupted_update(&other).is_none());
+
+        // Non-private directory is refused/ignored.
+        fs::set_permissions(&f.root, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(inspect_interrupted_update(&f.destination).is_none());
+        fs::set_permissions(&f.root, fs::Permissions::from_mode(0o700)).unwrap();
     }
 }

@@ -32,7 +32,7 @@ const ENQUEUED: u8 = 7;
 const PHASE: u8 = 15;
 const HOOK_RETURNED: u8 = 16;
 const OWNER_ACK: u8 = 32;
-const MAX_CLAIM: Duration = Duration::from_millis(500);
+const MAX_CLAIM: Duration = Duration::from_millis(100);
 #[derive(Debug, PartialEq, Eq)]
 enum ClaimDisposition {
     Accepted,
@@ -43,6 +43,7 @@ pub(super) struct Published {
     pub policy: Arc<ObservationPolicy>,
     pub app: String,
     pub foreground: usize,
+    pub foreground_pid: u32,
     pub callback: Option<ShortcutHandler>,
     pub input_callback: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -66,6 +67,7 @@ impl HookShared {
                 policy,
                 app: String::new(),
                 foreground: 0,
+                foreground_pid: 0,
                 callback: None,
                 input_callback: None,
             }),
@@ -84,7 +86,9 @@ impl HookShared {
     pub fn note(&self, user: bool) {
         let revision = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
         if user {
-            self.user_revision.store(revision, Ordering::Release);
+            // fetch_max keeps the published revision monotonic even when two
+            // notes race: a slower fetch_add result must never move it back.
+            self.user_revision.fetch_max(revision, Ordering::AcqRel);
             if let Ok(mut timestamp) = self.timestamp.try_lock() {
                 *timestamp = Some(Instant::now());
             }

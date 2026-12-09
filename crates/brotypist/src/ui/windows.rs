@@ -135,6 +135,13 @@ pub(super) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // No panic may cross the system ABI into the window manager.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        procedure_inner(hwnd, msg, wp, lp)
+    }))
+    .unwrap_or_else(|_| unsafe { DefWindowProcW(hwnd, msg, wp, lp) })
+}
+unsafe fn procedure_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_COMMAND => queue(Event::Command(
             wp.0 & 0xffff,
@@ -3009,6 +3016,20 @@ unsafe extern "system" fn choice_row_proc(
     id: usize,
     data: usize,
 ) -> LRESULT {
+    // No panic may cross the system ABI into the window manager.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        choice_row_inner(hwnd, msg, wp, lp, id, data)
+    }))
+    .unwrap_or_else(|_| unsafe { DefSubclassProc(hwnd, msg, wp, lp) })
+}
+unsafe fn choice_row_inner(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    id: usize,
+    data: usize,
+) -> LRESULT {
     unsafe {
         if !matches!(msg, WM_PAINT | WM_PRINTCLIENT) {
             return DefSubclassProc(hwnd, msg, wp, lp);
@@ -3080,10 +3101,34 @@ struct ChoiceWindow {
     foreground: HWND,
     rows: usize,
     labels: Vec<HWND>,
-    paint: Box<ChoicePaint>,
+    // Raw pointer behind Deref: SetWindowSubclass hands the same address to
+    // choice_row_proc, which can re-enter synchronously from
+    // SetWindowPos/UpdateWindow. Every borrow is short-lived and never held
+    // across a Win32 call; the box is reclaimed in Drop.
+    paint: ChoicePaintPtr,
+}
+/// Shared paint storage owned by ChoiceWindow and loaned to choice_row_proc.
+struct ChoicePaintPtr(*mut ChoicePaint);
+impl std::ops::Deref for ChoicePaintPtr {
+    type Target = ChoicePaint;
+    fn deref(&self) -> &ChoicePaint {
+        unsafe { &*self.0 }
+    }
+}
+impl std::ops::DerefMut for ChoicePaintPtr {
+    fn deref_mut(&mut self) -> &mut ChoicePaint {
+        unsafe { &mut *self.0 }
+    }
 }
 thread_local! {static CHOICES:RefCell<Vec<usize>>=const{RefCell::new(Vec::new())};}
 unsafe extern "system" fn choice_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // No panic may cross the system ABI into the window manager.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        choice_inner(hwnd, msg, wp, lp)
+    }))
+    .unwrap_or_else(|_| unsafe { DefWindowProcW(hwnd, msg, wp, lp) })
+}
+unsafe fn choice_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_MOUSEACTIVATE {
         return LRESULT(MA_NOACTIVATE as isize);
     }
@@ -3127,7 +3172,16 @@ impl ChoiceWindow {
                 Some(instance),
                 None,
             )?;
-            let paint = Box::new(ChoicePaint {
+            // Row geometry is authored at 96 DPI; scale every metric by the
+            // window's actual DPI so high-DPI hosts keep the same proportions.
+            let dpi = GetDpiForWindow(window);
+            let scale = if dpi == 0 { 96 } else { dpi } as f64 / 96.0;
+            let pad = (8.0 * scale).round() as i32;
+            let row_height = (32.0 * scale).round() as i32;
+            let row_offset = (6.0 * scale).round() as i32;
+            let label_width = (424.0 * scale).round() as i32;
+            let label_height = (26.0 * scale).round() as i32;
+            let paint = ChoicePaintPtr(Box::into_raw(Box::new(ChoicePaint {
                 text: Vec::new(),
                 diagnostic: std::cell::Cell::new(None),
                 painted: std::cell::Cell::new(0),
@@ -3135,7 +3189,7 @@ impl ChoiceWindow {
                 required: 0,
                 foreground: HWND::default(),
                 reporter: None,
-            });
+            })));
             let mut result = Self {
                 window,
                 current: None,
@@ -3150,10 +3204,10 @@ impl ChoiceWindow {
                     w!("STATIC"),
                     w!(""),
                     WS_CHILD | WINDOW_STYLE(SS_NOTIFY.0 | SS_NOPREFIX.0),
-                    8,
-                    i * 32 + 6,
-                    424,
-                    26,
+                    pad,
+                    i * row_height + row_offset,
+                    label_width,
+                    label_height,
                     Some(window),
                     Some(HMENU((i + 1) as usize as *mut _)),
                     Some(instance),
@@ -3170,7 +3224,7 @@ impl ChoiceWindow {
                         label,
                         Some(choice_row_proc),
                         i as usize,
-                        (&*result.paint as *const ChoicePaint) as usize
+                        result.paint.0 as usize
                     )
                     .as_bool(),
                     "Chooser paint observer could not attach."
@@ -3181,14 +3235,14 @@ impl ChoiceWindow {
         }
     }
     fn set_paint_reporter(&mut self, reporter: Option<PaintReporter>) {
-        self.paint.diagnostic.set(None);
-        self.paint.reporter = reporter;
+        (*self.paint).diagnostic.set(None);
+        (*self.paint).reporter = reporter;
     }
     fn hide(&mut self) -> Option<Command> {
-        self.paint.diagnostic.set(None);
-        self.paint.painted.set(0);
-        self.paint.observed_rows.set(0);
-        self.paint.required = 0;
+        (*self.paint).diagnostic.set(None);
+        (*self.paint).painted.set(0);
+        (*self.paint).observed_rows.set(0);
+        (*self.paint).required = 0;
         unsafe {
             let _ = ShowWindow(self.window, SW_HIDE);
         }
@@ -3200,7 +3254,7 @@ impl ChoiceWindow {
         let _ = self.hide();
         let p: overlay::Presentation = serde_json::from_value(event.clone())?;
         let diagnostic = &event["diagnostic"];
-        self.paint
+        (*self.paint)
             .diagnostic
             .set(if diagnostic["lane"] == "chooser" {
                 diagnostic["trace_id"]
@@ -3232,10 +3286,18 @@ impl ChoiceWindow {
                 "No choices"
             );
             self.foreground = GetForegroundWindow();
-            self.paint.foreground = self.foreground;
-            self.paint.text.clear();
+            (*self.paint).foreground = self.foreground;
+            (*self.paint).text.clear();
+            // Row geometry is authored at 96 DPI; scale by the window's actual
+            // DPI so high-DPI hosts keep the same proportions.
+            let dpi = GetDpiForWindow(self.window);
+            let scale = if dpi == 0 { 96 } else { dpi } as f64 / 96.0;
+            let pad = (8.0 * scale).round() as i32;
+            let row_height = (32.0 * scale).round() as i32;
+            let border = (2.0 * scale).round() as i32;
+            let label_height = (26.0 * scale).round() as i32;
             let x = rect[0].round() as i32;
-            let y = (rect[1] + rect[3] + 4.0).round() as i32;
+            let y = (rect[1] + rect[3] + 4.0 * scale).round() as i32;
             let mut work = RECT::default();
             SystemParametersInfoW(
                 SPI_GETWORKAREA,
@@ -3243,7 +3305,7 @@ impl ChoiceWindow {
                 Some((&mut work as *mut RECT).cast()),
                 SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
             )?;
-            let width = 440;
+            let width = (440.0 * scale).round() as i32;
             ensure!(
                 x >= work.left && x + width <= work.right && y >= work.top,
                 "Chooser cannot be placed completely on screen."
@@ -3252,7 +3314,7 @@ impl ChoiceWindow {
                 .choices
                 .len()
                 .min(5)
-                .min(((work.bottom - y - 2) / 32).max(0) as usize);
+                .min(((work.bottom - y - border) / row_height).max(0) as usize);
             let dc = GetDC(Some(self.window));
             let old = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
             let mut visible = Vec::new();
@@ -3268,19 +3330,19 @@ impl ChoiceWindow {
                 let units: Vec<_> = title.encode_utf16().collect();
                 let mut size = SIZE::default();
                 if !GetTextExtentPoint32W(dc, &units, &mut size).as_bool()
-                    || size.cx > width - 16
-                    || size.cy > 26
+                    || size.cx > width - pad * 2
+                    || size.cy > label_height
                 {
                     continue;
                 }
                 set_text(self.labels[i], &title);
-                self.paint.text.push(units);
+                (*self.paint).text.push(units);
                 visible.push(row.clone());
             }
             let _ = SelectObject(dc, old);
             ReleaseDC(Some(self.window), dc);
             self.rows = visible.len();
-            self.paint.required = (1u8 << self.rows) - 1;
+            (*self.paint).required = (1u8 << self.rows) - 1;
             ensure!(
                 self.rows > 0 && GetForegroundWindow() == self.foreground,
                 "No complete visible choice row"
@@ -3294,7 +3356,7 @@ impl ChoiceWindow {
                 x,
                 y,
                 width,
-                self.rows as i32 * 32 + 2,
+                self.rows as i32 * row_height + border,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             )?;
             let _ = UpdateWindow(self.window);
@@ -3308,7 +3370,7 @@ impl ChoiceWindow {
             ensure!(
                 IsWindowVisible(self.window).as_bool()
                     && GetForegroundWindow() == self.foreground
-                    && self.paint.painted.get() == self.paint.required,
+                    && (*self.paint).painted.get() == (*self.paint).required,
                 "Chooser refused"
             );
             Ok(visible.join("\n"))
@@ -3333,11 +3395,12 @@ impl ChoiceWindow {
 impl Drop for ChoiceWindow {
     fn drop(&mut self) {
         unsafe {
-            self.paint.diagnostic.set(None);
+            (*self.paint).diagnostic.set(None);
             for (id, label) in self.labels.iter().enumerate() {
                 let _ = RemoveWindowSubclass(*label, Some(choice_row_proc), id);
             }
             let _ = DestroyWindow(self.window);
+            let _ = Box::from_raw(self.paint.0);
         }
     }
 }

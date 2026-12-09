@@ -292,15 +292,14 @@ impl DocsHelper {
         if !services.allowed(&native, true) {
             return Err("docs_policy_denied");
         }
-        if let Some(t) = target.as_deref() {
-            if t.session.foreground.window_pid != pid
+        if let Some(t) = target.as_deref()
+            && (t.session.foreground.window_pid != pid
                 || t.session.foreground.app_id != native.foreground.app_id
                 || t.window != window
-                || t.document_id != document_id
+                || t.document_id != document_id)
             {
                 return Err("docs_target_changed");
             }
-        }
         let focus = native
             .app
             .element("AXFocusedUIElement")
@@ -576,6 +575,7 @@ impl DocsHelper {
         safe(&node, description, hidden, disabled)?;
         Ok(node)
     }
+    #[allow(clippy::too_many_arguments)]
     fn wait_named(
         &self,
         services: &mut CaptureServices<'_>,

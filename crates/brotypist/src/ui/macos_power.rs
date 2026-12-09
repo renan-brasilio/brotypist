@@ -308,11 +308,10 @@ impl PowerUi {
         }
     }
     pub fn release_card(&mut self, name: &str) {
-        if let Some(card) = self.cards.remove(name) {
-            if let Some(layer) = card.icon.layer() {
+        if let Some(card) = self.cards.remove(name)
+            && let Some(layer) = card.icon.layer() {
                 layer.removeAllAnimations();
             }
-        }
     }
     fn style_box(&self, box_view: &NSBox) {
         box_view.setFillColor(&NSColor::controlBackgroundColor());
@@ -321,7 +320,7 @@ impl PowerUi {
         } else {
             NSColor::separatorColor()
         };
-        box_view.setBorderColor(&*border);
+        box_view.setBorderColor(&border);
         box_view.setBorderWidth(if self.flags.increase_contrast { 2. } else { 1. });
     }
     fn render_card(&self, name: &str) {
@@ -366,8 +365,8 @@ impl PowerUi {
         for name in self.cards.keys() {
             self.render_card(name);
         }
-        if let Some(panel) = &self.help {
-            if let Some(view) = panel.contentView() {
+        if let Some(panel) = &self.help
+            && let Some(view) = panel.contentView() {
                 unsafe {
                     let _: () = msg_send![&*view,setFillColor:&*NSColor::controlBackgroundColor()];
                     let _: () = msg_send![&*view,setBorderColor:&*if flags.increase_contrast{NSColor::labelColor()}else{NSColor::separatorColor()}];
@@ -375,7 +374,6 @@ impl PowerUi {
                     let _: () = msg_send![&*view,setBorderWidth:border];
                 }
             }
-        }
     }
     fn charge_motion(&self, view: &NSView) {
         if !motion_allowed(self.flags, self.closed, self.observer.ivars().active.get()) {
@@ -401,13 +399,11 @@ impl PowerUi {
     }
     pub fn set_pane_visible(&mut self, visible: bool) {
         self.pane_visible = visible;
-        if !visible {
-            if let Some(view) = &self.arrival {
-                if let Some(layer) = view.layer() {
+        if !visible
+            && let Some(view) = &self.arrival
+                && let Some(layer) = view.layer() {
                     layer.removeAnimationForKey(&NSString::from_str("inklow.arrival"));
                 }
-            }
-        }
         for card in self.cards.values() {
             if !visible {
                 if let Some(layer) = card.icon.layer() {
@@ -547,11 +543,10 @@ impl PowerUi {
     }
     pub fn hide_help_surface(&mut self) {
         if let Some(panel) = &self.help {
-            if let Some(view) = panel.contentView() {
-                if let Some(layer) = view.layer() {
+            if let Some(view) = panel.contentView()
+                && let Some(layer) = view.layer() {
                     layer.removeAllAnimations();
                 }
-            }
             panel.orderOut(None);
         }
     }
@@ -566,13 +561,11 @@ impl PowerUi {
         }
         let mut start = 0.;
         if let Some(previous) = &self.arrival {
-            if std::ptr::eq(&**previous, view) {
-                if let Some(layer) = view.layer() {
-                    if let Some(live) = unsafe { layer.presentationLayer() } {
+            if std::ptr::eq(&**previous, view)
+                && let Some(layer) = view.layer()
+                    && let Some(live) = unsafe { layer.presentationLayer() } {
                         start = live.opacity() as f64;
                     }
-                }
-            }
             if let Some(layer) = previous.layer() {
                 layer.removeAnimationForKey(&NSString::from_str("inklow.arrival"));
             }
@@ -605,18 +598,15 @@ impl PowerUi {
                 layer.removeAllAnimations();
             }
         }
-        if let Some(panel) = &self.help {
-            if let Some(view) = panel.contentView() {
-                if let Some(layer) = view.layer() {
+        if let Some(panel) = &self.help
+            && let Some(view) = panel.contentView()
+                && let Some(layer) = view.layer() {
                     layer.removeAllAnimations();
                 }
-            }
-        }
-        if let Some(view) = &self.arrival {
-            if let Some(layer) = view.layer() {
+        if let Some(view) = &self.arrival
+            && let Some(layer) = view.layer() {
                 layer.removeAnimationForKey(&NSString::from_str("inklow.arrival"));
             }
-        }
     }
     fn drain_notices(&mut self) {
         let notices = self.observer.ivars().queue.take();

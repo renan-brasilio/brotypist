@@ -50,6 +50,8 @@ const LEFT_MOUSE_DOWN: u32 = 1;
 const LEFT_MOUSE_UP: u32 = 2;
 const REPLAY_LIMIT: usize = 256;
 const REPLAY_TIME: Duration = Duration::from_secs(2);
+const TAB_TRACE_LIMIT: usize = 96;
+const TAB: u16 = 48;
 const STOP_TIME: Duration = Duration::from_secs(2);
 
 type InputCallback = Arc<dyn Fn() + Send + Sync>;
@@ -98,6 +100,7 @@ struct ChooserLease {
 struct ChooserRegistry {
     owner: Weak<AtomicU64>,
     lease: Option<ChooserLease>,
+    review: [Option<ChooserLease>; 4],
     generation: u64,
 }
 impl ChooserRegistry {
@@ -126,6 +129,7 @@ impl ChooserRegistry {
 static CHOOSER_TARGETS: Mutex<ChooserRegistry> = Mutex::new(ChooserRegistry {
     owner: Weak::new(),
     lease: None,
+    review: [None, None, None, None],
     generation: 0,
 });
 
@@ -136,6 +140,31 @@ pub fn publish_chooser_hit_region(region: Option<ChooserHitRegion>) {
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .publish(region);
+}
+
+pub fn publish_review_hit_regions(regions: [Option<ChooserHitRegion>; 4]) {
+    let mut registry = CHOOSER_TARGETS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let revision = registry
+        .owner
+        .upgrade()
+        .map(|revision| revision.load(Ordering::Acquire));
+    for (index, region) in regions.into_iter().enumerate() {
+        let next = region.filter(ChooserHitRegion::valid).zip(revision);
+        if registry.review[index]
+            .as_ref()
+            .map(|lease| (lease.region, lease.revision))
+            != next
+        {
+            registry.generation = registry.generation.wrapping_add(1);
+            registry.review[index] = next.map(|(region, revision)| ChooserLease {
+                region,
+                revision,
+                generation: registry.generation,
+            });
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -287,7 +316,12 @@ struct State {
     next_gate: u64,
     replay: VecDeque<Queued>,
     driving: bool,
-    suppressed: SuppressedKeyUps,
+    suppressed: KeySet,
+    /// Keys whose down reached the host without a delivered up. Their up is
+    /// always delivered: a host left holding a key repeats it indefinitely.
+    delivered: KeySet,
+    /// Content-free Tab decisions for diagnostics: time, step, physical state.
+    tab_trace: VecDeque<(Instant, &'static str, bool)>,
     timeouts: VecDeque<Instant>,
     revision: u64,
     revision_signal: Arc<AtomicU64>,
@@ -295,6 +329,8 @@ struct State {
     timestamp: Option<Instant>,
     dead_key: bool,
     notify: bool,
+    needs_reenable: bool,
+    needs_blind_sync: bool,
     chooser_press: Option<ChooserPress>,
     message: &'static str,
 }
@@ -313,7 +349,9 @@ impl Default for State {
             next_gate: 0,
             replay: VecDeque::new(),
             driving: false,
-            suppressed: SuppressedKeyUps::default(),
+            suppressed: KeySet::default(),
+            delivered: KeySet::default(),
+            tab_trace: VecDeque::with_capacity(TAB_TRACE_LIMIT),
             timeouts: VecDeque::with_capacity(4),
             revision: 0,
             user_revision: 0,
@@ -321,12 +359,24 @@ impl Default for State {
             timestamp: None,
             dead_key: false,
             notify: false,
+            needs_reenable: false,
+            needs_blind_sync: false,
             chooser_press: None,
             message: "not started",
         }
     }
 }
 impl State {
+    fn trace(&mut self, code: u16, step: &'static str) {
+        if code != TAB {
+            return;
+        }
+        if self.tab_trace.len() >= TAB_TRACE_LIMIT {
+            self.tab_trace.pop_front();
+        }
+        self.tab_trace
+            .push_back((Instant::now(), step, key_physically_down(TAB)));
+    }
     fn note(&mut self, user: bool, now: Instant) {
         self.chooser_press = None;
         self.revision = self.revision.wrapping_add(1);
@@ -349,7 +399,9 @@ impl State {
         registry
             .lease
             .as_ref()
-            .is_some_and(|lease| self.chooser_pointer(kind, pointer, lease))
+            .into_iter()
+            .chain(registry.review.iter().flatten())
+            .any(|lease| self.chooser_pointer(kind, pointer, lease))
     }
     fn chooser_pointer(&mut self, kind: u32, pointer: PointerTarget, lease: &ChooserLease) -> bool {
         if self.stopping
@@ -427,10 +479,28 @@ impl State {
         now: Instant,
     ) -> bool {
         if kind == KEY_UP {
-            return !self.suppressed.remove(&code);
+            // A later repeat of this press may have been consumed and armed
+            // suppression; the up still belongs to the down the host received.
+            if self.delivered.remove(&code) {
+                self.suppressed.remove(&code);
+                self.trace(code, "up delivered for delivered down");
+                return true;
+            }
+            let swallowed = self.suppressed.remove(&code);
+            self.trace(
+                code,
+                if swallowed {
+                    "up suppressed"
+                } else {
+                    "up delivered"
+                },
+            );
+            return !swallowed;
         }
         if kind == KEY_DOWN {
             self.suppressed.remove(&code);
+            self.delivered.insert(code);
+            self.trace(code, "down delivered");
             if flags & FUNCTION == 0
                 || self
                     .layout
@@ -448,6 +518,7 @@ impl State {
     fn open(&mut self, action: &Action, original: Event, now: Instant) -> u64 {
         self.next_gate = self.next_gate.wrapping_add(1);
         let id = self.next_gate;
+        self.trace(original.code, "gate opened");
         self.gate = Some(Gate {
             id,
             code: original.code,
@@ -502,6 +573,14 @@ impl State {
             return;
         }
         let consumed = gate.consumed || gate.issued;
+        self.trace(
+            gate.code,
+            match (consumed && !gate.bypass, gate.aborted) {
+                (true, _) => "gate released: consumed",
+                (false, true) => "gate released: aborted, replaying",
+                (false, false) => "gate released: rejected, replaying",
+            },
+        );
         if consumed && !gate.bypass {
             self.suppressed.insert(gate.code);
         } else {
@@ -536,6 +615,14 @@ impl State {
         }
     }
     fn enqueue(&mut self, event: Event, now: Instant) {
+        self.trace(
+            event.code,
+            match event.kind {
+                KEY_DOWN => "down queued",
+                KEY_UP => "up queued",
+                _ => "event queued",
+            },
+        );
         let was_holding = self.holding();
         if self.holding() {
             let over_limit = self
@@ -560,12 +647,23 @@ impl State {
             return;
         };
         gate.dispatching = false;
-        if gate.bypass {
+        let code = gate.code;
+        self.trace(
+            code,
             if accepted {
-                if let Some(event) = gate.original.as_mut() {
+                "handler accepted"
+            } else {
+                "handler declined"
+            },
+        );
+        let Some(gate) = self.gate.as_mut() else {
+            return;
+        };
+        if gate.bypass {
+            if accepted
+                && let Some(event) = gate.original.as_mut() {
                     event.flags &= !ALTERNATE;
                 }
-            }
             gate.ready = true;
             gate.consumed = false;
             self.dead_key = false;
@@ -574,6 +672,43 @@ impl State {
             gate.consumed |= gate.issued;
         }
         self.release(now);
+    }
+    /// While the tap is disabled, physical events reach the host unseen, so
+    /// pending suppression no longer proves which down the host received.
+    /// An unmatched up is harmless; a swallowed up leaves a key held.
+    fn blind(&mut self) {
+        self.trace(TAB, "tap blind");
+        self.suppressed = KeySet::default();
+        #[cfg(test)]
+        {
+            self.merge_physically_down(sample_physically_down_keys());
+            self.needs_blind_sync = false;
+        }
+        #[cfg(not(test))]
+        {
+            self.needs_blind_sync = true;
+        }
+    }
+    fn merge_physically_down(&mut self, down: [u64; 2]) {
+        self.delivered.0[0] |= down[0];
+        self.delivered.0[1] |= down[1];
+    }
+    /// A replayed down whose up was neither queued nor still physically
+    /// pending (it overtook the queue while the tap was blind) gets an
+    /// immediate synthetic up; a late physical up is then suppressed.
+    fn release_after_replay(&mut self, code: u16) -> bool {
+        if self
+            .replay
+            .iter()
+            .any(|queued| queued.event.kind == KEY_UP && queued.event.code == code)
+            || key_physically_down(code)
+        {
+            return false;
+        }
+        self.delivered.remove(&code);
+        self.suppressed.insert(code);
+        self.trace(code, "synthetic up after replay");
+        true
     }
     fn timeout(&mut self, now: Instant) {
         while self
@@ -584,12 +719,39 @@ impl State {
             self.timeouts.pop_front();
         }
         self.timeouts.push_back(now);
+        self.trace(TAB, "tap timeout");
+        self.blind();
         self.abort(now);
         self.note(true, now);
         if self.timeouts.len() > 3 {
             self.enabled = false;
             self.message = "macOS repeatedly timed out the keyboard tap; interception is disabled. Pause and resume global typing to retry.";
         }
+    }
+}
+#[cfg(test)]
+thread_local! {
+    /// Tests model physical key state; by default every key is still held.
+    static RELEASED: std::cell::RefCell<KeySet> = std::cell::RefCell::new(KeySet::default());
+}
+fn sample_physically_down_keys() -> [u64; 2] {
+    let mut bits = [0u64; 2];
+    for code in 0u16..128 {
+        if key_physically_down(code) {
+            bits[usize::from(code) / 64] |= 1u64 << (code % 64);
+        }
+    }
+    bits
+}
+fn key_physically_down(code: u16) -> bool {
+    #[cfg(test)]
+    {
+        !RELEASED.with(|released| released.borrow().contains(code))
+    }
+    #[cfg(not(test))]
+    // SAFETY: read-only HID state query with no borrowed inputs.
+    unsafe {
+        super::ax::ffi::CGEventSourceKeyState(1, code)
     }
 }
 fn is_function_key(key: &str) -> bool {
@@ -600,15 +762,20 @@ fn is_function_key(key: &str) -> bool {
 
 /// A CGKeyCode is u16. A fixed bitset avoids allocator work when consuming or
 /// matching keyups, including unusual keycodes outside the usual hardware map.
-struct SuppressedKeyUps([u64; 1024]);
-impl Default for SuppressedKeyUps {
+#[derive(Clone)]
+struct KeySet([u64; 1024]);
+impl Default for KeySet {
     fn default() -> Self {
         Self([0; 1024])
     }
 }
-impl SuppressedKeyUps {
+impl KeySet {
     fn insert(&mut self, code: u16) {
         self.0[usize::from(code) / 64] |= 1u64 << (code % 64);
+    }
+    #[cfg(test)]
+    fn contains(&self, code: u16) -> bool {
+        self.0[usize::from(code) / 64] & (1u64 << (code % 64)) != 0
     }
     fn remove(&mut self, code: &u16) -> bool {
         let word = &mut self.0[usize::from(*code) / 64];
@@ -635,16 +802,21 @@ impl Shared {
         self.lock().note(user, Instant::now());
         self.notify();
     }
-    fn post(&self, event: Event) {
+    fn post(&self, event: Event, release: bool) {
+        let (code, flags) = (event.code, event.flags);
         #[cfg(test)]
         if event.native.0.is_null() {
-            self.posted
-                .lock()
-                .unwrap()
-                .push((event.kind, event.code, event.flags, event.serial));
+            let mut posted = self.posted.lock().unwrap();
+            posted.push((event.kind, event.code, event.flags, event.serial));
+            if release {
+                posted.push((KEY_UP, code, flags, usize::MAX));
+            }
             return;
         }
         event.post();
+        if release {
+            post_release(code, flags);
+        }
     }
     fn notify(&self) {
         let callback = {
@@ -668,7 +840,7 @@ impl Shared {
         }
         loop {
             enum Work {
-                Post(Event),
+                Post(Event, bool),
                 Dispatch(u64, Action, Option<ShortcutHandler>),
                 Done,
             }
@@ -682,6 +854,7 @@ impl Shared {
                     Work::Done
                 } else if let Some(queued) = state.replay.pop_front() {
                     let event = queued.event;
+                    state.trace(event.code, "replaying");
                     let action = if queued.redispatch && event.kind == KEY_DOWN {
                         state.action(event.code, event.flags)
                     } else {
@@ -704,7 +877,9 @@ impl Shared {
                         event.has_characters,
                         now,
                     ) {
-                        Work::Post(event)
+                        let release =
+                            event.kind == KEY_DOWN && state.release_after_replay(event.code);
+                        Work::Post(event, release)
                     } else {
                         continue;
                     }
@@ -714,7 +889,7 @@ impl Shared {
                 }
             };
             match work {
-                Work::Post(event) => self.post(event),
+                Work::Post(event, release) => self.post(event, release),
                 Work::Dispatch(id, action, handler) => {
                     let accepted = invoke(handler, action);
                     self.lock().complete_dispatch(id, accepted, Instant::now());
@@ -731,6 +906,20 @@ impl Shared {
         let accepted = invoke(handler, action);
         self.lock().complete_dispatch(id, accepted, Instant::now());
         self.pump();
+    }
+}
+fn post_release(code: u16, flags: u64) {
+    // SAFETY: Create returns an owned event or null; it is tagged so our tap
+    // ignores it, posted, then released exactly once.
+    unsafe {
+        let raw = CGEventCreateKeyboardEvent(ptr::null_mut(), code, false);
+        if raw.is_null() {
+            return;
+        }
+        CGEventSetFlags(raw, flags);
+        CGEventSetIntegerValueField(raw, SOURCE_TAG, SYNTHETIC_TAG);
+        CGEventPost(1, raw);
+        CFRelease(raw);
     }
 }
 fn invoke(handler: Option<ShortcutHandler>, action: Action) -> bool {
@@ -812,6 +1001,7 @@ impl Input {
                 .unwrap_or_else(|error| error.into_inner());
             registry.owner = Arc::downgrade(&revision);
             registry.lease = None;
+            registry.review = [None, None, None, None];
         }
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (done_tx, done_rx) = mpsc::sync_channel(1);
@@ -903,6 +1093,14 @@ impl Input {
     pub fn finish(&self, consumed: bool) -> Result<()> {
         let mut state = self.shared.lock();
         let now = Instant::now();
+        state.trace(
+            TAB,
+            if consumed {
+                "runtime finished: consumed"
+            } else {
+                "runtime finished: rejected"
+            },
+        );
         if let Some(gate) = state.gate.as_mut() {
             gate.ready = true;
             gate.committing = false;
@@ -1037,6 +1235,7 @@ impl Input {
                 .unwrap_or_else(|error| error.into_inner());
             if registry.owner.as_ptr() == Arc::as_ptr(&revision) {
                 registry.lease = None;
+                registry.review = [None, None, None, None];
                 registry.owner = Weak::new();
             }
         }
@@ -1091,6 +1290,21 @@ impl Input {
                 "queued_input": gate.events.len(), "deadline_elapsed": now >= gate.deadline
             })
         });
+        let first = state.tab_trace.front().map(|entry| entry.0);
+        let tab_trace: Vec<_> = state
+            .tab_trace
+            .iter()
+            .map(|(time, step, held)| {
+                json!({
+                    "ms": first.map_or(0, |first| time.saturating_duration_since(first).as_millis() as u64),
+                    "step": step, "tab_physically_down": held
+                })
+            })
+            .collect();
+        let trace_age_ms = state
+            .tab_trace
+            .back()
+            .map(|entry| now.saturating_duration_since(entry.0).as_millis() as u64);
         let timeouts = state
             .timeouts
             .iter()
@@ -1106,13 +1320,14 @@ impl Input {
             "input_revision": state.revision, "user_input_revision": state.user_revision,
             "pending_input": state.holding(), "shortcut_gate": gate,
             "replaying": state.driving, "replay_queue_length": state.replay.len(),
-            "stopping": state.stopping, "thread_owned": self.worker.is_some() })
+            "stopping": state.stopping, "thread_owned": self.worker.is_some(),
+            "tab_trace_last_entry_age_ms": trace_age_ms, "tab_trace": tab_trace })
     }
 }
 impl Drop for Input {
     fn drop(&mut self) {
-        if self.stop().is_err() {
-            if let Some(worker) = self.worker.take() {
+        if self.stop().is_err()
+            && let Some(worker) = self.worker.take() {
                 // Never detach a still-running native owner in Drop. A reaper
                 // retains its JoinHandle until cleanup acknowledgment/exit.
                 let retained = Arc::new(Mutex::new(Some(worker)));
@@ -1132,7 +1347,6 @@ impl Drop for Input {
                     std::mem::forget(retained);
                 }
             }
-        }
     }
 }
 
@@ -1187,11 +1401,19 @@ unsafe extern "C" fn keyboard_callback(
 }
 unsafe fn receive(shared: &Shared, kind: u32, raw: Native) -> Native {
     if kind == TAP_TIMEOUT {
-        shared.lock().timeout(Instant::now());
+        {
+            let mut state = shared.lock();
+            state.timeout(Instant::now());
+            state.needs_reenable = true;
+        }
         shared.pump();
         return raw;
     }
     if kind == TAP_USER_DISABLED {
+        let mut state = shared.lock();
+        state.trace(TAB, "tap disabled by macOS");
+        state.blind();
+        state.needs_reenable = true;
         return raw;
     } // owner loop restores requested state
     if raw.is_null() {
@@ -1359,10 +1581,12 @@ fn event_loop(
                 state.expire(Instant::now());
             }
             shared.pump();
-            let state = shared.lock();
+            let mut state = shared.lock();
             let desired = state.tap_needed();
             let exit =
                 state.stopping && !state.holding() && !state.driving && state.replay.is_empty();
+            let mut sync_blind = std::mem::take(&mut state.needs_blind_sync);
+            let reenable = std::mem::take(&mut state.needs_reenable);
             drop(state);
             if exit {
                 break;
@@ -1370,13 +1594,31 @@ fn event_loop(
             if desired != enabled {
                 CGEventTapEnable(tap, desired);
                 enabled = desired;
+                sync_blind = true;
+                let mut state = shared.lock();
+                state.trace(
+                    TAB,
+                    if desired {
+                        "tap enabled"
+                    } else {
+                        "tap disabled"
+                    },
+                );
+                state.suppressed = KeySet::default();
             }
-            // Re-enable timeout/user-disabled notifications only according to
-            // current intent, including notifications queued by our own disable.
-            if enabled {
-                CGEventTapEnable(tap, true);
+            if sync_blind {
+                // Sample HID key state outside the mutex and callback.
+                let down = sample_physically_down_keys();
+                shared.lock().merge_physically_down(down);
             }
-            CGEventTapEnable(pointer, true);
+            // Re-enable only when macOS actually reported timeout/disable,
+            // avoiding 200+ WindowServer Mach IPCs/sec while idle.
+            if reenable {
+                if enabled {
+                    CGEventTapEnable(tap, true);
+                }
+                CGEventTapEnable(pointer, true);
+            }
             CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, 1);
         }
     }
@@ -1505,6 +1747,7 @@ mod tests {
         let mut registry = ChooserRegistry {
             owner: Arc::downgrade(&state.revision_signal),
             lease: None,
+            review: [None, None, None, None],
             generation: 0,
         };
         registry.publish(Some(chooser_region()));
@@ -1954,6 +2197,15 @@ mod tests {
         for (key, value) in status.as_object().unwrap() {
             if value.is_string() {
                 assert!(matches!(key.as_str(), "keyboard" | "input_source"));
+            } else if key == "tab_trace" {
+                // Fixed step labels, relative times and the physical Tab state only.
+                for entry in value.as_array().unwrap() {
+                    let entry = entry.as_object().unwrap();
+                    assert_eq!(entry.len(), 3);
+                    assert!(entry["step"].is_string() && entry["ms"].is_number());
+                    assert!(entry["tab_physically_down"].is_boolean());
+                }
+                assert!(!value.as_array().unwrap().is_empty());
             } else {
                 assert!(value.is_boolean() || value.is_number() || value.is_null());
             }
@@ -2126,5 +2378,241 @@ mod tests {
             .collect();
         assert_eq!(serials, [1]); // initiating down can never repeat an issued edit
         input.stop_with_timeout(Duration::ZERO).unwrap();
+    }
+
+    /// Mirrors `receive` for a keyboard event without a native CGEvent.
+    fn simulated_tap(shared: &Arc<Shared>, ev: Event) {
+        let mut state = shared.lock();
+        let now = Instant::now();
+        let queue = state.holding() || state.driving || !state.replay.is_empty();
+        let action = if !queue && ev.kind == KEY_DOWN {
+            state.action(ev.code, ev.flags)
+        } else {
+            None
+        };
+        if queue {
+            state.enqueue(ev, now);
+            drop(state);
+            shared.pump();
+        } else if let Some(action) = action {
+            let id = state.open(&action, ev, now);
+            let handler = state.handler.clone();
+            drop(state);
+            shared.dispatch(id, action, handler);
+        } else {
+            let (kind, code, serial) = (ev.kind, ev.code, ev.serial);
+            let pass = state.ordinary(kind, code, ev.flags, true, now);
+            drop(state);
+            if pass {
+                shared.posted.lock().unwrap().push((kind, code, 0, serial));
+            }
+        }
+    }
+    #[test]
+    fn randomized_tab_bursts_never_deliver_a_down_without_its_up() {
+        let physical = |held: bool| {
+            RELEASED.with(|released| {
+                let mut released = released.borrow_mut();
+                if held {
+                    released.remove(&48);
+                } else {
+                    released.insert(48);
+                }
+            })
+        };
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..4000 {
+            let input = Input::new();
+            let decisions = Arc::new(AtomicU64::new(next()));
+            let verdicts = Arc::new(Mutex::new(Vec::new()));
+            let verdict_log = verdicts.clone();
+            let handler: ShortcutHandler = Arc::new(move |_| {
+                let accepted = decisions.fetch_add(0x9E37, Ordering::AcqRel) % 4 != 0;
+                verdict_log.lock().unwrap().push(accepted);
+                accepted
+            });
+            {
+                let mut state = input.shared.lock();
+                state.enabled = true;
+                state.policy = Some(Arc::new(
+                    ObservationPolicy::new(&crate::config::Config::default()).unwrap(),
+                ));
+                state.layout.insert(48, "Tab".into());
+                state.handler = Some(handler);
+            }
+            let mut down = false;
+            physical(false);
+            let mut serial = 0;
+            let mut log = Vec::new();
+            for _ in 0..32 {
+                let pending = {
+                    let state = input.shared.lock();
+                    state
+                        .gate
+                        .as_ref()
+                        .is_some_and(|g| !g.dispatching && !g.ready)
+                };
+                match next() % 8 {
+                    3 if down => {
+                        serial += 1;
+                        log.push("R");
+                        simulated_tap(&input.shared, event(KEY_DOWN, 48, serial));
+                    }
+                    4 => {
+                        log.push("X");
+                        if let Some(gate) = input.shared.lock().gate.as_mut() {
+                            gate.deadline = Instant::now() - Duration::from_millis(1);
+                        }
+                        input.shared.pump();
+                    }
+                    5 => {
+                        // macOS disabled the tap by timeout: this physical
+                        // event reaches the app unseen, then the notice arrives.
+                        serial += 1;
+                        let kind = if down { KEY_UP } else { KEY_DOWN };
+                        down = !down;
+                        log.push(if kind == KEY_DOWN { "bD" } else { "bU" });
+                        physical(down);
+                        input
+                            .shared
+                            .posted
+                            .lock()
+                            .unwrap()
+                            .push((kind, 48, 0, serial));
+                        input.shared.lock().timeouts.clear();
+                        input.shared.lock().timeout(Instant::now());
+                        input.shared.pump();
+                    }
+                    6 => {
+                        let enabled = next() % 2 == 0;
+                        log.push(if enabled { "E+" } else { "E-" });
+                        input.set_enabled(enabled);
+                    }
+                    0 | 1 => {
+                        serial += 1;
+                        let kind = if down { KEY_UP } else { KEY_DOWN };
+                        down = !down;
+                        log.push(if kind == KEY_DOWN { "D" } else { "U" });
+                        physical(down);
+                        simulated_tap(&input.shared, event(kind, 48, serial));
+                    }
+                    _ if pending => {
+                        // 0: rejected; 1: reservation consumes without an
+                        // edit; 2: edit committed (if the gate still allows it).
+                        let consumed = match next() % 3 {
+                            0 => false,
+                            1 => true,
+                            _ => {
+                                let committed = input.commit();
+                                if committed {
+                                    input.mutation_finished();
+                                }
+                                committed
+                            }
+                        };
+                        log.push(if consumed { "F+" } else { "F-" });
+                        input.finish(consumed).unwrap();
+                    }
+                    _ => {}
+                }
+            }
+            if down {
+                serial += 1;
+                log.push("U");
+                physical(false);
+                simulated_tap(&input.shared, event(KEY_UP, 48, serial));
+            }
+            for _ in 0..64 {
+                if input.shared.lock().gate.is_none() {
+                    break;
+                }
+                log.push("F-");
+                input.finish(false).unwrap();
+            }
+            let delivered: Vec<_> = input
+                .shared
+                .posted
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.1 == 48)
+                .map(|e| e.0)
+                .collect();
+            assert_ne!(
+                delivered.last(),
+                Some(&KEY_DOWN),
+                "round {round}: host left holding Tab; log {log:?}, handler {:?}",
+                verdicts.lock().unwrap()
+            );
+        }
+        RELEASED.with(|released| *released.borrow_mut() = KeySet::default());
+    }
+    #[test]
+    fn consumed_repeat_cannot_swallow_the_up_of_a_delivered_tab() {
+        let input = Input::new();
+        let verdicts = Arc::new(Mutex::new(VecDeque::from([false, true])));
+        let next = verdicts.clone();
+        let handler: ShortcutHandler = Arc::new(move |_| next.lock().unwrap().pop_front().unwrap());
+        {
+            let mut state = input.shared.lock();
+            state.enabled = true;
+            state.policy = Some(Arc::new(
+                ObservationPolicy::new(&crate::config::Config::default()).unwrap(),
+            ));
+            state.layout.insert(48, "Tab".into());
+            state.handler = Some(handler);
+        }
+        // No offer: the first Tab reaches the host. The held key repeats while
+        // a fresh offer is painted, and the runtime consumes that repeat.
+        simulated_tap(&input.shared, event(KEY_DOWN, 48, 1));
+        simulated_tap(&input.shared, event(KEY_DOWN, 48, 2));
+        input.finish(true).unwrap();
+        simulated_tap(&input.shared, event(KEY_UP, 48, 3));
+        let serials: Vec<_> = input
+            .shared
+            .posted
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| e.3)
+            .collect();
+        assert_eq!(
+            serials,
+            [1, 3],
+            "the host must see the Tab it received released"
+        );
+    }
+    #[test]
+    fn replayed_tab_whose_up_overtook_a_blind_tap_is_released() {
+        let input = Input::new();
+        let id = {
+            let mut state = input.shared.lock();
+            state.open(&Action::Word, event(KEY_DOWN, 48, 1), Instant::now())
+        };
+        input
+            .shared
+            .dispatch(id, Action::Word, Some(Arc::new(|_| true)));
+        // macOS timed out the tap: the physical up bypassed the held down.
+        RELEASED.with(|released| released.borrow_mut().insert(48));
+        input.shared.lock().timeout(Instant::now());
+        input.finish(false).unwrap();
+        RELEASED.with(|released| *released.borrow_mut() = KeySet::default());
+        assert_eq!(
+            *input.shared.posted.lock().unwrap(),
+            [(KEY_DOWN, 48, 0, 1), (KEY_UP, 48, 0, usize::MAX)]
+        );
+        // The late physical up, if any, is not delivered twice.
+        assert!(
+            !input
+                .shared
+                .lock()
+                .ordinary(KEY_UP, 48, 0, true, Instant::now())
+        );
     }
 }

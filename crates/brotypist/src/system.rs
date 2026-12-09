@@ -197,14 +197,13 @@ pub fn set_launch_at_login(enabled: bool) -> Result<bool> {
     }
 }
 fn write_login(path: &Path, mac: bool, enabled: bool, arguments: &[OsString]) -> Result<()> {
-    if let Ok(metadata) = std::fs::symlink_metadata(path) {
-        if metadata.file_type().is_symlink() || !file_login_state(path, mac)? {
+    if let Ok(metadata) = std::fs::symlink_metadata(path)
+        && (metadata.file_type().is_symlink() || !file_login_state(path, mac)?) {
             bail!(
                 "A different or invalid startup entry already exists at {}. It was not overwritten.",
                 path.display()
             );
         }
-    }
     if !enabled {
         match std::fs::remove_file(path) {
             Ok(()) => (),
@@ -263,17 +262,16 @@ pub fn install_wayland_input_method() -> Result<PathBuf> {
     Ok(path)
 }
 fn write_wayland_entry(path: &Path, command: &str) -> Result<()> {
-    if let Ok(metadata) = std::fs::symlink_metadata(path) {
-        if metadata.file_type().is_symlink()
+    if let Ok(metadata) = std::fs::symlink_metadata(path)
+        && (metadata.file_type().is_symlink()
             || !metadata.is_file()
-            || !owned_desktop(&std::fs::read_to_string(path)?)
+            || !owned_desktop(&std::fs::read_to_string(path)?))
         {
             bail!(
                 "A different input-method entry already exists at {}; it was not overwritten.",
                 path.display()
             );
         }
-    }
     let content = format!(
         "[Desktop Entry]\nType=Application\nName=BroTypist\nGenericName=Predictive typing input method\nComment=Manual controls for supported KDE Wayland text inputs; ordinary inline completion unavailable\nExec={command}\nIcon=com.inklow.Inklow\nTerminal=false\nNoDisplay=true\nX-KDE-Wayland-VirtualKeyboard=true\nX-Inklow-Owned=true\n"
     );
@@ -806,6 +804,12 @@ pub fn screen_context(
         },
     )
 }
+type OcrFn<'a> = &'a mut dyn FnMut(
+    &Snapshot,
+    &dyn Fn() -> bool,
+    &mut dyn FnMut() -> Result<bool>,
+    usize,
+) -> Result<ContextRead>;
 fn screen_context_with(
     snapshot: &Snapshot,
     bridge: &mut dyn WindowContext,
@@ -813,12 +817,7 @@ fn screen_context_with(
     max_chars: usize,
     accessibility: bool,
     screenshot: bool,
-    ocr: &mut dyn FnMut(
-        &Snapshot,
-        &dyn Fn() -> bool,
-        &mut dyn FnMut() -> Result<bool>,
-        usize,
-    ) -> Result<ContextRead>,
+    ocr: OcrFn<'_>,
 ) -> Result<ContextRead> {
     let terminal = matches!(
         snapshot.app_id.as_str(),

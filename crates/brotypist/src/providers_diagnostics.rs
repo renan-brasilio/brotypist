@@ -5,7 +5,8 @@
 //! not GPU completion, compositor presentation, input latency or native acceptance.
 use super::{
     FramingCache, GenerationOptions, HealingReplay, MAX_SUGGESTION_CHARS, OutputStream,
-    UTILITY_GRAMMAR, alternatives, healing_tail, native_prompt_tokens, native_stops,
+    UTILITY_GRAMMAR, alternatives, completion_grammar, healing_tail, native_prompt_tokens,
+    native_stops,
 };
 use crate::{
     config::Config,
@@ -80,15 +81,14 @@ pub fn prompt_projection(
         .validated_family
         .take()
         .context("Missing validated family")?;
-    let grammar = if utility {
+    let grammar = if options.writing_review {
+        Some(crate::grammar::REVIEW_GRAMMAR.into())
+    } else if options.grammar_check {
+        Some(crate::grammar::RESPONSE_GRAMMAR.into())
+    } else if utility {
         Some(UTILITY_GRAMMAR.into())
-    } else if replay.is_empty() {
-        None
     } else {
-        Some(format!(
-            "root ::= {} [^\\n\\r]*",
-            serde_json::to_string(&replay)?
-        ))
+        completion_grammar(&replay, suffix)
     };
     let stops = native_stops(Some(&family), utility)
         .into_iter()
@@ -296,6 +296,7 @@ impl DiagnosticSession {
     pub fn clear_cache(&mut self) {
         self.model.diagnostic_clear_cache();
     }
+    #[allow(clippy::too_many_arguments)]
     fn stream_one(
         &mut self,
         prefix: &str,
@@ -337,21 +338,27 @@ impl DiagnosticSession {
         } else {
             None
         };
-        let grammar = if utility {
+        let grammar = if options.writing_review {
+            Some(crate::grammar::REVIEW_GRAMMAR.into())
+        } else if options.grammar_check {
+            Some(crate::grammar::RESPONSE_GRAMMAR.into())
+        } else if utility {
             Some(UTILITY_GRAMMAR.into())
-        } else if !healing.is_empty() {
-            Some(format!(
-                "root ::= {} [^\\n\\r]* [^ \\t\\n\\r.,!?;:] [^\\n\\r]*",
-                serde_json::to_string(&healing)?
-            ))
         } else {
-            Some("root ::= [^\\n\\r]* [^ \\t\\n\\r.,!?;:] [^\\n\\r]*".into())
+            completion_grammar(&healing, suffix)
         };
-        let limit = (token_cap as usize)
-            .checked_add(replay_tokens)
-            .context("Native diagnostic token allowance overflow")?
-            .min(self.model.context_size().saturating_sub(tokens.len() + 1));
-        let sampler = SamplerOptions::for_family(family.as_deref(), diverse);
+        let limit = if options.grammar_check || options.writing_review {
+            options.token_budget(&self.config)
+        } else {
+            token_cap as usize
+        }
+        .checked_add(replay_tokens)
+        .context("Native diagnostic token allowance overflow")?
+        .min(self.model.context_size().saturating_sub(tokens.len() + 1));
+        let mut sampler = SamplerOptions::for_family(family.as_deref(), diverse);
+        if options.grammar_check {
+            sampler.temperature = 0.0;
+        }
         let stops = native_stops(family.as_deref(), utility);
         let bos = self
             .model

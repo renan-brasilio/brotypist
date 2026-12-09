@@ -71,13 +71,12 @@ On macOS, Electron/Chromium controls with unreliable replacement setters support
 ordinary completion only when safe inline geometry is available. Emoji,
 synonym and typo replacement are disabled in those append-only controls.
 
-The **unreleased working candidate** adds a separate, guarded emoji-only path
-for eligible native WhatsApp fields on macOS. It selects only the shortcode or
-emoticon range, sends Unicode to the verified target process, and requires exact
-text/caret readback. It does not enable synonyms, typo correction or general
-replacement, and does not change the Electron/Chromium limits above. Actual
-WhatsApp observations were nonmutating accessibility metadata; controlled native
-component proof is not acceptance of editing a real WhatsApp conversation.
+The **unreleased working candidate** supports emoji and writing review in
+eligible native WhatsApp drafts on macOS. It selects the exact shortcode,
+emoticon, or approved suggestion range, sends Unicode to the verified target
+process, and requires exact text and caret readback. Synonym and typo
+replacement continue to require the ordinary Accessibility setter. Writing
+review in WhatsApp has controlled runtime coverage and awaits live draft testing.
 
 For the macOS VS Code compatibility path in 0.5.1, code-editor completions remain
 an explicit per-app opt-in. VS Code 1.144's native EditContext backend does not
@@ -186,14 +185,11 @@ run them. Windows automatic updates remain held; install alpha updates manually.
 
 - **Complete:** type normally in a supported field. **Tab** accepts the next
   word of eligible visible grey text; default **Escape** dismisses. In the
-  unreleased candidate, verified completion acceptance in **native WhatsApp**
-  reserves the accept-word key for that exact writing field. Extra Tabs without
-  visible text do nothing, even after a pause or a genuine no-offer. Typing,
-  caret/selection or focus changes, Escape, policy/safety revocation and
-  unconfirmed edits release the reservation. Other apps retain the maximum
-  two-second renewal/repaint guard; ordinary Tab outside its scope is unchanged.
-  Neither policy accepts unseen text or retries a no-offer. Exhausted verified
-  suggestions renew with normal debounce. Configure bindings in **Settings → Shortcuts**.
+  unreleased candidate, **native WhatsApp** waits for a 650 ms pause in a quick
+  run of Tabs before generating another suggestion. Extra Tabs during the
+  two-second guard leave the draft alone when there is no visible suggestion.
+  Typing, caret or focus changes, Escape, and unconfirmed edits can release the
+  guard sooner. Configure bindings in **Settings → Shortcuts**.
 - **Find emoji:** in an eligible emoji-replacement field, type `:sweat_smile` or
   `:sorriso` at the start of a line or after a space. A closing `:` is optional.
   With emoticons enabled, `:-)` or `<3` also offers a choice. These are supported
@@ -207,6 +203,37 @@ run them. Windows automatic updates remain held; install alpha updates manually.
   BroTypist** in the resident menu closes the app and its worker.
 - **Updates:** **Check for Updates…** verifies publisher-signed metadata.
   Downloading and installing remain your choice.
+
+### Grammar and wording on macOS (Unreleased)
+
+In **Settings → General → Writing & Language**, enable **Grammar & wording
+suggestions**. After a pause, BroTypist checks the current line in supported
+editable fields with your local GGUF model. Red underlines mark potential
+grammar errors. Green underlines mark optional wording improvements. Click an
+underline to open the suggestion beside it, then choose **Apply** or **Dismiss**.
+Turn the setting off to stop checking and clear the underlines.
+
+The feature starts off and uses only the current line, up to 500 Unicode
+characters. The field needs reliable text-range geometry and replacement
+support. Writing quality varies by model and language.
+
+### Grammar checking from the CLI (Unreleased)
+
+With a compatible local GGUF model selected, pass a UTF-8 passage of up to
+500 Unicode characters to the CLI. You can also select a model for one run
+with `--model-path`.
+
+```sh
+printf 'Ela chegaram ontem.\n' | BroTypist-cli grammar check
+printf 'Ela chegaram ontem.\n' | BroTypist-cli grammar fix
+```
+
+`check` prints JSON with status `correction_available` and a proposed
+`correction`, or status `no_correction` when the model offers none. `fix`
+prints the proposed text or the original input, preserving leading and trailing
+whitespace. A failed request exits nonzero and leaves stdout empty. Grammar
+quality varies by model and language. This first version runs from the CLI
+and sends only the supplied passage to the local model.
 
 ### Settings and save results (Unreleased)
 

@@ -1349,8 +1349,8 @@ fn emoji_app_events(
                 let responder: *mut AnyObject = msg_send![window, firstResponder];
                 ensure!(
                     active
-                        && key == window as *const _ as *mut _
-                        && responder == editor as *const _ as *mut _,
+                        && std::ptr::eq(key, window)
+                        && std::ptr::eq(responder, editor),
                     "Owned Unicode focus/field changed"
                 );
                 ensure!(

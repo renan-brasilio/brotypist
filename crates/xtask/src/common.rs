@@ -561,14 +561,13 @@ fn promote_with(
     }
     sync_directory(to.parent().unwrap())?;
     if let Err(error) = rename(bundle, to) {
-        if had_previous {
-            if let Err(restore) = rename(&backup, to) {
+        if had_previous
+            && let Err(restore) = rename(&backup, to) {
                 bail!(
                     "promotion failed: {error}; restore failed: {restore}; previous build retained at {}",
                     backup.display()
                 );
             }
-        }
         return Err(error.into());
     }
     // Commit point: the new complete app occupies destination. An interrupt before cleanup retains the old sibling.

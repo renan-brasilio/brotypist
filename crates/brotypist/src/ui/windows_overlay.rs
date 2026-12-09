@@ -124,13 +124,27 @@ struct Paint {
 }
 pub struct Overlay {
     window: HWND,
-    paint: Box<Paint>,
+    // Raw pointer: GWLP_USERDATA hands the same address to WndProc, which can
+    // re-enter synchronously from SetWindowPos/UpdateWindow. Every access is a
+    // short, non-overlapping borrow; the box is reclaimed in Drop.
+    paint: *mut Paint,
     pub current: Option<Presentation>,
     foreground: HWND,
     dpi: u32,
     pub visible: String,
 }
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // No panic may cross the system ABI into the window manager.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        dispatch(hwnd, msg, wp, lp)
+    }))
+    .unwrap_or_else(|_| unsafe { DefWindowProcW(hwnd, msg, wp, lp) })
+}
+unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_ERASEBKGND {
+        // WM_PAINT fills the whole client rect; erase would flicker first.
+        return LRESULT(1);
+    }
     if msg == WM_NCHITTEST {
         return LRESULT(HTTRANSPARENT as isize);
     }
@@ -228,8 +242,13 @@ impl Overlay {
                 Some(instance),
                 None,
             )?;
-            SetLayeredWindowAttributes(window, COLORREF(0xff00ff), 255, LWA_COLORKEY)?;
-            let mut paint = Box::new(Paint {
+            if let Err(error) =
+                SetLayeredWindowAttributes(window, COLORREF(0xff00ff), 255, LWA_COLORKEY)
+            {
+                let _ = DestroyWindow(window);
+                return Err(error.into());
+            }
+            let paint = Box::into_raw(Box::new(Paint {
                 text: Vec::new(),
                 font: HFONT::default(),
                 y: 0,
@@ -241,8 +260,8 @@ impl Overlay {
                 painted: Cell::new(false),
                 diagnostic: Cell::new(None),
                 reporter: None,
-            });
-            SetWindowLongPtrW(window, GWLP_USERDATA, (&mut *paint as *mut Paint) as isize);
+            }));
+            SetWindowLongPtrW(window, GWLP_USERDATA, paint as isize);
             Ok(Self {
                 window,
                 paint,
@@ -259,11 +278,15 @@ impl Overlay {
     }
     pub fn set_paint_reporter(&mut self, reporter: Option<PaintReporter>) {
         // Installing a reporter cannot retroactively observe an older view.
-        self.paint.diagnostic.set(None);
-        self.paint.reporter = reporter;
+        unsafe {
+            (*self.paint).diagnostic.set(None);
+            (*self.paint).reporter = reporter;
+        }
     }
     pub fn hide(&mut self) -> Option<Command> {
-        self.paint.diagnostic.set(None);
+        unsafe {
+            (*self.paint).diagnostic.set(None);
+        }
         unsafe {
             let _ = ShowWindow(self.window, SW_HIDE);
         }
@@ -277,7 +300,7 @@ impl Overlay {
                     && IsWindowVisible(self.window).as_bool()
                     && !IsIconic(self.foreground).as_bool()
                     && GetDpiForWindow(self.foreground) == self.dpi
-                    && self.paint.painted.get())
+                    && (*self.paint).painted.get())
         }
     }
     pub fn show(&mut self, event: &Value) -> Result<Command> {
@@ -300,7 +323,9 @@ impl Overlay {
                 Ok(p.ack(text))
             }
             Err(_) => {
-                self.paint.diagnostic.set(None);
+                unsafe {
+                    (*self.paint).diagnostic.set(None);
+                }
                 unsafe {
                     let _ = ShowWindow(self.window, SW_HIDE);
                 }
@@ -341,7 +366,7 @@ impl Overlay {
                 DEFAULT_CHARSET,
                 OUT_DEFAULT_PRECIS,
                 CLIP_DEFAULT_PRECIS,
-                DEFAULT_QUALITY,
+                NONANTIALIASED_QUALITY,
                 0,
                 PCWSTR(name.as_ptr()),
             );
@@ -377,19 +402,19 @@ impl Overlay {
                 let _ = DeleteObject(font.into());
                 anyhow::bail!("No visible same-line prefix");
             };
-            if !self.paint.font.0.is_null() {
-                let _ = DeleteObject(self.paint.font.into());
+            if !(*self.paint).font.0.is_null() {
+                let _ = DeleteObject((*self.paint).font.into());
             }
-            self.paint.font = font;
-            self.paint.text = units;
-            self.paint.y = 0;
-            self.paint.transparent = true;
-            self.paint.color = COLORREF(0x888888);
-            self.paint.width = size.cx.max(1);
-            self.paint.height = tm.tmHeight;
-            self.paint.foreground = self.foreground;
-            self.paint.painted.set(false);
-            self.paint.diagnostic.set(diagnostic);
+            (*self.paint).font = font;
+            (*self.paint).text = units;
+            (*self.paint).y = 0;
+            (*self.paint).transparent = true;
+            (*self.paint).color = COLORREF(0x888888);
+            (*self.paint).width = size.cx.max(1);
+            (*self.paint).height = tm.tmHeight;
+            (*self.paint).foreground = self.foreground;
+            (*self.paint).painted.set(false);
+            (*self.paint).diagnostic.set(diagnostic);
             SetWindowPos(
                 self.window,
                 Some(HWND_TOPMOST),
@@ -402,7 +427,7 @@ impl Overlay {
             let _ = InvalidateRect(Some(self.window), None, true);
             let _ = UpdateWindow(self.window);
             ensure!(
-                self.paint.painted.get()
+                (*self.paint).painted.get()
                     && IsWindowVisible(self.window).as_bool()
                     && GetForegroundWindow() == self.foreground,
                 "Presentation refused"
@@ -413,13 +438,14 @@ impl Overlay {
 }
 impl Drop for Overlay {
     fn drop(&mut self) {
-        self.paint.diagnostic.set(None);
         unsafe {
+            (*self.paint).diagnostic.set(None);
             let _ = ShowWindow(self.window, SW_HIDE);
             SetWindowLongPtrW(self.window, GWLP_USERDATA, 0);
             let _ = DestroyWindow(self.window);
-            if !self.paint.font.0.is_null() {
-                let _ = DeleteObject(self.paint.font.into());
+            let paint = Box::from_raw(self.paint);
+            if !paint.font.0.is_null() {
+                let _ = DeleteObject(paint.font.into());
             }
         }
     }

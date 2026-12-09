@@ -15,7 +15,10 @@ use std::{
 };
 
 pub const LLAMA_REVISION: &str = "0c1e57098bba43ac29e6e3b677cdceebdd22334f";
+type AbortCallback = unsafe extern "C" fn(*mut c_void) -> bool;
 unsafe extern "C" {
+    fn bt_llama_backend_init_once();
+    fn bt_llama_set_abort(owner: *mut c_void, cb: Option<AbortCallback>, user: *mut c_void);
     fn bt_llama_open(
         path: *const c_char,
         auto_gpu: c_int,
@@ -193,6 +196,38 @@ impl std::ops::AddAssign for DecodeWork {
     }
 }
 
+unsafe extern "C" fn native_abort_flag(data: *mut c_void) -> bool {
+    // SAFETY: data is the &AtomicBool registered with bt_llama_set_abort; the
+    // callback only runs inside the synchronous decode the guard wraps.
+    unsafe { &*data.cast::<AtomicBool>() }.load(Ordering::Acquire)
+}
+
+/// Installs the cooperative cancel callback for the duration of `decode` and
+/// always clears it on drop, before the borrowed `cancel` flag can expire.
+struct DecodeAbortGuard {
+    owner: *mut c_void,
+}
+impl DecodeAbortGuard {
+    fn new(owner: *mut c_void, cancel: &AtomicBool) -> Self {
+        // SAFETY: cancel outlives this guard and decode is synchronous.
+        unsafe {
+            bt_llama_set_abort(
+                owner,
+                Some(native_abort_flag),
+                cancel as *const AtomicBool as *mut c_void,
+            );
+        }
+        Self { owner }
+    }
+}
+impl Drop for DecodeAbortGuard {
+    fn drop(&mut self) {
+        unsafe {
+            bt_llama_set_abort(self.owner, None, std::ptr::null_mut());
+        }
+    }
+}
+
 /// Per-evaluation counters, including work retained on cancellation/error.
 /// Sampled tokens include EOG and tokens withheld by UTF-8/healing/display fences.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -313,6 +348,10 @@ impl NativeModel {
             .map_or(1, |n| n.get())
             .min(i32::MAX as usize) as i32;
         let mut error = [0u8; 512];
+        // The llama backend is process-global; initialize it exactly once so
+        // coexisting NativeModel owners never race init/free.
+        static BACKEND_INIT: std::sync::Once = std::sync::Once::new();
+        BACKEND_INIT.call_once(|| unsafe { bt_llama_backend_init_once() });
         // SAFETY: all pointers are borrowed only during the call; success returns
         // a uniquely owned allocation released by this owner's Drop.
         let raw = unsafe {
@@ -668,6 +707,7 @@ impl NativeModel {
         self.work.cache_resets += 1;
     }
     fn decode(&mut self, tokens: &[i32], cancel: &AtomicBool, prompt: bool) -> Result<bool> {
+        let _abort = DecodeAbortGuard::new(self.owner.as_ptr(), cancel);
         for batch in tokens.chunks(64) {
             if cancel.load(Ordering::Acquire) {
                 return Ok(false);
@@ -807,6 +847,7 @@ impl NativeModel {
     }
     /// Callback receives UTF-8 deltas and one terminal reason. Returning false
     /// stops native consumption immediately, releasing the request's sampler.
+    #[allow(clippy::too_many_arguments)]
     pub fn generate(
         &mut self,
         tokens: &[i32],
@@ -939,6 +980,10 @@ impl Tokenizer for NativeModel {
             let needed = count
                 .checked_neg()
                 .context("Native tokenization overflow.")? as usize;
+            ensure!(
+                needed <= 1_048_576,
+                "Native tokenization exceeds limit."
+            );
             tokens.resize(needed, 0);
             count = call(&mut tokens);
         }
@@ -1010,7 +1055,11 @@ impl ByteStream {
         Self {
             pending: Vec::new(),
             utf8: Vec::new(),
-            stops: stops.iter().map(|s| s.as_bytes().to_vec()).collect(),
+            stops: stops
+                .iter()
+                .map(|s| s.as_bytes().to_vec())
+                .filter(|s| !s.is_empty())
+                .collect(),
         }
     }
     fn push(&mut self, bytes: &[u8], terminal: Option<FinishReason>) -> Result<(String, bool)> {

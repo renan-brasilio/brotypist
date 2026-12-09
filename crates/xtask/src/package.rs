@@ -624,13 +624,11 @@ fn linux_dependencies(app: &Path, work: &Path) -> Result<String> {
     for soname in sonames {
         if let Some((name, suffix)) = soname.split_once(".so.") {
             local.push_str(&format!("{name} {suffix} brotypist\n"));
-        } else if let Some(base) = soname.strip_suffix(".so") {
-            if let Some((name, suffix)) = base.rsplit_once('-') {
-                if suffix.starts_with(|c: char| c.is_ascii_digit()) {
+        } else if let Some(base) = soname.strip_suffix(".so")
+            && let Some((name, suffix)) = base.rsplit_once('-')
+                && suffix.starts_with(|c: char| c.is_ascii_digit()) {
                     local.push_str(&format!("{name} {suffix} brotypist\n"));
                 }
-            }
-        }
     }
     fs::write(debian.join("shlibs.local"), local)?;
     let mut command = Command::new("dpkg-shlibdeps");

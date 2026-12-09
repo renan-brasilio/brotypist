@@ -62,6 +62,7 @@ const CHAT_BUNDLES: &[&str] = &[
 ];
 const CHAT_EDITORS: &[&str] = &["com.microsoft.vscode", "com.microsoft.vscodeinsiders"];
 /// Distributed notification requesting one content-free WhatsApp capture export.
+#[cfg(feature = "native-smoke")]
 const WHATSAPP_DIAGNOSTIC_NOTIFICATION: &str = "BroTypistExportWhatsAppDiagnostic";
 const CHAT_NAMES: &[&str] = &[
     "Chat Input (Agent), edit files in your workspace.",
@@ -444,25 +445,23 @@ impl MacContextTicket {
             }
             let role = element.string("AXRole").unwrap_or_default();
             let bounds = element.frame();
-            if let (Some(bounds), Some(window)) = (bounds, window_bounds) {
-                if !rect_intersects(bounds, window) {
+            if let (Some(bounds), Some(window)) = (bounds, window_bounds)
+                && !rect_intersects(bounds, window) {
                     continue;
                 }
-            }
             if role == "AXStaticText" && bounds.is_some() {
                 if !authorized() || !self.lease_valid() {
                     return Ok(ContextRead::blocked("accessibility"));
                 }
-                if let Some(value) = element.string("AXValue") {
-                    if !value.trim().is_empty() {
+                if let Some(value) = element.string("AXValue")
+                    && !value.trim().is_empty() {
                         let value: String = value.chars().take(remaining).collect();
                         remaining = remaining.saturating_sub(value.chars().count() + 1);
                         chunks.push(value)
                     }
-                }
             }
-            if depth < 8 && !matches!(role.as_str(), "AXTextField" | "AXTextArea") {
-                if let Some(children) = element.children() {
+            if depth < 8 && !matches!(role.as_str(), "AXTextField" | "AXTextArea")
+                && let Some(children) = element.children() {
                     stack.extend(
                         children
                             .into_iter()
@@ -470,7 +469,6 @@ impl MacContextTicket {
                             .map(|child| (child, depth + 1)),
                     )
                 }
-            }
         }
         if !authorized() || self.resolve()?.is_none() {
             return Ok(ContextRead::blocked("accessibility"));
@@ -901,12 +899,11 @@ impl MacBridge {
     ) -> Result<()> {
         self.owner()?;
         adapter.configure(&self.config)?;
-        if let Some(mut old) = self.terminal.take() {
-            if let Err(error) = old.stop() {
+        if let Some(mut old) = self.terminal.take()
+            && let Err(error) = old.stop() {
                 self.terminal = Some(old);
                 return Err(error);
             }
-        }
         self.terminal = Some(adapter);
         Ok(())
     }
@@ -916,12 +913,11 @@ impl MacBridge {
     ) -> Result<()> {
         self.owner()?;
         adapter.configure(&self.config)?;
-        if let Some(mut old) = self.appearance.take() {
-            if let Err(error) = old.stop() {
+        if let Some(mut old) = self.appearance.take()
+            && let Err(error) = old.stop() {
                 self.appearance = Some(old);
                 return Err(error);
             }
-        }
         self.appearance = Some(adapter);
         Ok(())
     }
@@ -966,11 +962,10 @@ impl MacBridge {
         if self.native_dirty.swap(false, Ordering::AcqRel) {
             self.input.clear_composition();
         }
-        if self.diagnostic_requested.swap(false, Ordering::AcqRel) {
-            if let Err(error) = self.export_whatsapp_diagnostic() {
+        if self.diagnostic_requested.swap(false, Ordering::AcqRel)
+            && let Err(error) = self.export_whatsapp_diagnostic() {
                 eprintln!("BroTypist: WhatsApp diagnostic export failed: {error}");
             }
-        }
         Ok(())
     }
     pub fn session(&mut self) -> Result<Option<MacSession>> {
@@ -1399,9 +1394,8 @@ impl MacBridge {
                     &[&front.executable, &focus.session.name],
                 )
                 .value
-        {
-            if let Some(evidence) = evidence {
-                if let Some(mut adapter) = self.appearance.take() {
+            && let Some(evidence) = evidence
+                && let Some(mut adapter) = self.appearance.take() {
                     let styled = adapter.style(&mut self.capture_services(), &snapshot, &evidence);
                     self.appearance = Some(adapter);
                     if let Some(styled) = styled? {
@@ -1411,8 +1405,6 @@ impl MacBridge {
                         }
                     }
                 }
-            }
-        }
         let Some(after) = self.focused()? else {
             self.capture_diagnostic = "focus_changed_after_capture";
             return Ok(None);
@@ -1469,8 +1461,8 @@ impl MacBridge {
         });
     }
     fn capture_native(&mut self) -> Result<Option<Snapshot>> {
-        if let Some(session) = self.session()? {
-            if exact_member(&session.foreground.app_id, TERMINALS) {
+        if let Some(session) = self.session()?
+            && exact_member(&session.foreground.app_id, TERMINALS) {
                 if !self.config.terminal_completion {
                     return Ok(None);
                 }
@@ -1481,7 +1473,6 @@ impl MacBridge {
                 self.terminal = Some(adapter);
                 return result;
             }
-        }
         Ok(self.capture_ordinary()?.map(|(snapshot, _)| snapshot))
     }
     fn ensure_whatsapp_capture(&mut self) -> bool {
@@ -1519,11 +1510,10 @@ impl MacBridge {
         if snapshot.app_id != "net.whatsapp.WhatsApp" || !self.ensure_whatsapp_capture() {
             return;
         }
-        if let Some(capture) = self.whatsapp_capture.as_mut() {
-            if capture.pid == snapshot.window_pid && capture.app_id == snapshot.app_id {
+        if let Some(capture) = self.whatsapp_capture.as_mut()
+            && capture.pid == snapshot.window_pid && capture.app_id == snapshot.app_id {
                 diagnostic.retain_failure(&mut capture.last_validated_gap_failure);
             }
-        }
     }
     /// Retains only stage codes for WhatsApp captures; nothing is written until requested.
     fn record_whatsapp_stage(&mut self) {
@@ -1559,7 +1549,11 @@ impl MacBridge {
                     "allowed": self.policy.allowed(&capture.app_id, "", &[&capture.executable, &capture.name], false),
                     "improve_compatibility": self.policy.rule_bool(&capture.app_id, "", "improve_compatibility", true),
                 },
-                "accessibility_shape": whatsapp_ax_shape(capture.pid),
+                "accessibility_shape": if running_app_matches(capture.pid, &capture.app_id) {
+                    whatsapp_ax_shape(capture.pid)
+                } else {
+                    serde_json::json!({"status": "pid_mismatch_or_exited"})
+                },
             })
         });
         let output = serde_json::json!({
@@ -1603,6 +1597,30 @@ struct WhatsAppCapture {
     stages: BTreeMap<&'static str, u32>,
     compatibility: serde_json::Value,
     last_validated_gap_failure: Option<geometry::GapDiagnostic>,
+}
+
+fn running_app_matches(pid: i32, expected_bundle_id: &str) -> bool {
+    if pid <= 0 || expected_bundle_id.is_empty() {
+        return false;
+    }
+    objc2::rc::autoreleasepool(|_| {
+        let Some(class) = objc2::runtime::AnyClass::get(c"NSRunningApplication") else {
+            return false;
+        };
+        unsafe {
+            let app: *mut objc2::runtime::AnyObject =
+                objc2::msg_send![class, runningApplicationWithProcessIdentifier: pid];
+            if app.is_null() {
+                return false;
+            }
+            let terminated: bool = objc2::msg_send![app, isTerminated];
+            if terminated {
+                return false;
+            }
+            let bundle: *mut objc2_foundation::NSString = objc2::msg_send![app, bundleIdentifier];
+            !bundle.is_null() && (&*bundle).to_string() == expected_bundle_id
+        }
+    })
 }
 
 /// Describes an AX attribute by type/count only; strings are exposed only for role constants.
@@ -1704,6 +1722,114 @@ fn whatsapp_ax_shape(pid: i32) -> serde_json::Value {
         "application_focused_element": app.element("AXFocusedUIElement").map(|element| element_shape(&element, pid)),
         "system_focused_element": system_focus.map(|element| element_shape(&element, pid)),
     })
+}
+
+impl MacBridge {
+    /// The caller authorizes the kind of replacement. The selected range and
+    /// Quartz delivery share one exact native target and readback check.
+    fn replace_selected_unicode(
+        &mut self,
+        snapshot: &Snapshot,
+        start: usize,
+        length: usize,
+        text: &str,
+    ) -> Result<EditOutcome> {
+        self.owner()?;
+        self.clear_pending_unicode();
+        if !snapshot.can_replace_emoji
+            || snapshot.protected
+            || !snapshot.valid_range()
+            || snapshot.selection_length != 0
+            || length == 0
+            || text.is_empty()
+            || text.contains('\0')
+        {
+            return Ok(EditOutcome::Rejected);
+        }
+        // Prepare both the native range and exact readback before any mutation.
+        let Some(range) = scalar_native_range(snapshot, start, length) else {
+            return Ok(EditOutcome::Rejected);
+        };
+        let Some(expected) = expected_mutation(snapshot, start, length, text) else {
+            return Ok(EditOutcome::Rejected);
+        };
+        let revision = self.input.user_revision();
+        let Some((live, field)) = self.checked_current(snapshot)? else {
+            return Ok(EditOutcome::Rejected);
+        };
+        #[cfg(feature = "native-smoke")]
+        if self.owned_target.is_some() && !self.owned_emoji_current(&field) {
+            // Only the separate exact-field emoji enrollment may post to its PID.
+            return Ok(EditOutcome::Rejected);
+        }
+        let Some(started) = terminal::process_started(live.window_pid) else {
+            return Ok(EditOutcome::Rejected);
+        };
+        let Some(window) = field.element("AXWindow") else {
+            return Ok(EditOutcome::Rejected);
+        };
+        if !live.can_replace_emoji
+            || !self.emoji_replacement_supported(&field, &live.app_id)
+            || field.set_timeout(0.25).is_err()
+            || self.input.preflight_unicode().is_err()
+            || self.input.user_revision() != revision
+            || !self.input.commit()
+        {
+            return Ok(EditOutcome::Rejected);
+        }
+        let selected = field.set_range("AXSelectedTextRange", range);
+        self.input.mutation_finished();
+        // From this point even a failed setter may have changed selection.
+        // Never replay the initiating key or retry either native mutation.
+        if selected.is_err() {
+            return Ok(EditOutcome::Indeterminate);
+        }
+        let Ok(Some((selected, selected_field))) = self.capture_ordinary() else {
+            return Ok(EditOutcome::Indeterminate);
+        };
+        if selected_field != field
+            || !selected.matches_pending_unicode_selection(snapshot, start, length)
+            || !self.emoji_replacement_supported(&selected_field, &selected.app_id)
+            || self.input.user_revision() != revision
+            || self.input.preflight_unicode().is_err()
+            || !self.input.commit()
+        {
+            return Ok(EditOutcome::Indeterminate);
+        }
+        let posted = self
+            .input
+            .post_unicode_to_pid(text, selected.window_pid, || {
+                !self.stopped
+                    && ax::trusted()
+                    && secure_event_input_enabled() == Some(false)
+                    && self.input.user_revision() == revision
+                    && self.composition_clear(&selected_field)
+                    && terminal::process_started(selected.window_pid) == Some(started)
+                    && selected_field.pid() == Some(selected.window_pid)
+                    && selected_field.element("AXWindow").as_ref() == Some(&window)
+                    && frontmost_application().is_some_and(|(pid, app_id, _, _)| {
+                        pid == selected.window_pid && app_id == selected.app_id
+                    })
+                    && AxElement::application(selected.window_pid)
+                        .and_then(|app| app.element("AXFocusedUIElement"))
+                        .as_ref()
+                        == Some(&selected_field)
+                    && self.emoji_replacement_supported(&selected_field, &selected.app_id)
+            });
+        self.input.mutation_finished();
+        if posted.is_err() || self.input.user_revision() != revision {
+            return Ok(EditOutcome::Indeterminate);
+        }
+        let Ok(Some((after, _))) = self.capture_ordinary() else {
+            return Ok(EditOutcome::Indeterminate);
+        };
+        if self.input.user_revision() != revision {
+            return Ok(EditOutcome::Indeterminate);
+        }
+        Ok(classify_selected_unicode_readback(
+            snapshot, &after, &expected, true, start, length,
+        ))
+    }
 }
 
 impl NativeBridge for MacBridge {
@@ -1948,102 +2074,83 @@ impl NativeBridge for MacBridge {
         if snapshot.can_replace {
             return self.replace_range(snapshot, start, length, text);
         }
+        if start.checked_add(length) != Some(snapshot.caret) {
+            return Ok(EditOutcome::Rejected);
+        }
+        self.replace_selected_unicode(snapshot, start, length, text)
+    }
+    fn writing_review_replacement_supported(&self, snapshot: &Snapshot) -> bool {
+        snapshot.can_replace
+            || (snapshot.app_id == "net.whatsapp.WhatsApp" && snapshot.can_replace_emoji)
+    }
+    fn replace_writing_review_range(
+        &mut self,
+        snapshot: &Snapshot,
+        start: usize,
+        length: usize,
+        text: &str,
+    ) -> Result<EditOutcome> {
+        if snapshot.can_replace {
+            return self.replace_range(snapshot, start, length, text);
+        }
+        if !self.writing_review_replacement_supported(snapshot)
+            || length > 100
+            || text.chars().take(101).count() > 100
+            || text
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+            || snapshot.text.slice(start, length).is_none_or(|source| {
+                source
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+            })
+        {
+            return Ok(EditOutcome::Rejected);
+        }
+        self.replace_selected_unicode(snapshot, start, length, text)
+    }
+    fn writing_review_rect(
+        &mut self,
+        snapshot: &Snapshot,
+        start: usize,
+        length: usize,
+    ) -> Result<Option<Rect>> {
         self.owner()?;
-        self.clear_pending_unicode();
-        if !snapshot.can_replace_emoji
-            || snapshot.protected
-            || !snapshot.valid_range()
-            || snapshot.selection_length != 0
-            || length == 0
-            || start.checked_add(length) != Some(snapshot.caret)
-            || text.is_empty()
-            || text.contains('\0')
-        {
-            return Ok(EditOutcome::Rejected);
+        if length == 0 || !self.writing_review_replacement_supported(snapshot) {
+            return Ok(None);
         }
-        // Prepare both the native range and exact readback before any mutation.
-        let Some(range) = scalar_native_range(snapshot, start, length) else {
-            return Ok(EditOutcome::Rejected);
-        };
-        let Some(expected) = expected_mutation(snapshot, start, length, text) else {
-            return Ok(EditOutcome::Rejected);
-        };
-        let revision = self.input.user_revision();
         let Some((live, field)) = self.checked_current(snapshot)? else {
-            return Ok(EditOutcome::Rejected);
+            return Ok(None);
         };
-        #[cfg(feature = "native-smoke")]
-        if self.owned_target.is_some() && !self.owned_emoji_current(&field) {
-            // Only the separate exact-field emoji enrollment may post to its PID.
-            return Ok(EditOutcome::Rejected);
-        }
-        let Some(started) = terminal::process_started(live.window_pid) else {
-            return Ok(EditOutcome::Rejected);
+        let bounds_at = |start, length| {
+            let native = scalar_native_range(&live, start, length)?;
+            geometry::range_bounds(&field, &self.secure_description, native)
         };
-        let Some(window) = field.element("AXWindow") else {
-            return Ok(EditOutcome::Rejected);
+        let last = start.checked_add(length - 1);
+        let (Some(bounds), Some(first), Some(last)) = (
+            bounds_at(start, length),
+            bounds_at(start, 1),
+            last.and_then(|index| bounds_at(index, 1)),
+        ) else {
+            return Ok(None);
         };
-        if !live.can_replace_emoji
-            || !self.emoji_replacement_supported(&field, &live.app_id)
-            || field.set_timeout(0.25).is_err()
-            || self.input.preflight_unicode().is_err()
-            || self.input.user_revision() != revision
-            || !self.input.commit()
+        let same_row = |r: Rect| (r[1] - bounds[1]).abs() <= 1. && (r[3] - bounds[3]).abs() <= 1.;
+        let within = |clip: Rect| {
+            bounds[0] >= clip[0] - 1.
+                && bounds[1] >= clip[1] - 1.
+                && bounds[0] + bounds[2] <= clip[0] + clip[2] + 1.
+                && bounds[1] + bounds[3] <= clip[1] + clip[3] + 1.
+        };
+        if bounds[2] <= 0.
+            || !same_row(first)
+            || !same_row(last)
+            || !live.field_rect.is_none_or(within)
+            || !live.window_bounds.is_none_or(within)
+            || (live.field_rect.is_none() && live.window_bounds.is_none())
         {
-            return Ok(EditOutcome::Rejected);
+            return Ok(None);
         }
-        let selected = field.set_range("AXSelectedTextRange", range);
-        self.input.mutation_finished();
-        // From this point even a failed setter may have changed selection.
-        // Never replay the initiating key or retry either native mutation.
-        if selected.is_err() {
-            return Ok(EditOutcome::Indeterminate);
-        }
-        let Ok(Some((selected, selected_field))) = self.capture_ordinary() else {
-            return Ok(EditOutcome::Indeterminate);
-        };
-        if selected_field != field
-            || !selected.matches_pending_emoji_selection(snapshot, start, length)
-            || !self.emoji_replacement_supported(&selected_field, &selected.app_id)
-            || self.input.user_revision() != revision
-            || self.input.preflight_unicode().is_err()
-            || !self.input.commit()
-        {
-            return Ok(EditOutcome::Indeterminate);
-        }
-        let posted = self
-            .input
-            .post_unicode_to_pid(text, selected.window_pid, || {
-                !self.stopped
-                    && ax::trusted()
-                    && secure_event_input_enabled() == Some(false)
-                    && self.input.user_revision() == revision
-                    && self.composition_clear(&selected_field)
-                    && terminal::process_started(selected.window_pid) == Some(started)
-                    && selected_field.pid() == Some(selected.window_pid)
-                    && selected_field.element("AXWindow").as_ref() == Some(&window)
-                    && frontmost_application().is_some_and(|(pid, app_id, _, _)| {
-                        pid == selected.window_pid && app_id == selected.app_id
-                    })
-                    && AxElement::application(selected.window_pid)
-                        .and_then(|app| app.element("AXFocusedUIElement"))
-                        .as_ref()
-                        == Some(&selected_field)
-                    && self.emoji_replacement_supported(&selected_field, &selected.app_id)
-            });
-        self.input.mutation_finished();
-        if posted.is_err() || self.input.user_revision() != revision {
-            return Ok(EditOutcome::Indeterminate);
-        }
-        let Ok(Some((after, _))) = self.capture_ordinary() else {
-            return Ok(EditOutcome::Indeterminate);
-        };
-        if self.input.user_revision() != revision {
-            return Ok(EditOutcome::Indeterminate);
-        }
-        Ok(classify_emoji_readback(
-            snapshot, &after, &expected, true, start, length,
-        ))
+        Ok(Some(bounds))
     }
     fn range_rect(
         &mut self,
@@ -2799,7 +2906,7 @@ fn classify_readback(
     };
     (outcome, reason, readback)
 }
-fn classify_emoji_readback(
+fn classify_selected_unicode_readback(
     before: &Snapshot,
     after: &Snapshot,
     expected: &(String, usize),
@@ -2824,7 +2931,7 @@ fn classify_emoji_readback(
     {
         return EditOutcome::Indeterminate;
     }
-    if after.matches_pending_emoji_selection(before, start, length) {
+    if after.matches_pending_unicode_selection(before, start, length) {
         return EditOutcome::Dispatched;
     }
     classify_readback(before, after, expected, true).0
@@ -3151,11 +3258,9 @@ fn keyboard_state() -> (BTreeMap<u16, String>, InputSourceKind) {
         }
         if let Some(character) =
             native_string(unsafe { send0(native, c"charactersIgnoringModifiers") })
-        {
-            if character.len() == 1 && character.as_bytes()[0].is_ascii_alphabetic() {
+            && character.len() == 1 && character.as_bytes()[0].is_ascii_alphabetic() {
                 *name = character.to_ascii_uppercase()
             }
-        }
     }
     let kind = unsafe {
         let Some(source) = AxValue::from_owned(TISCopyCurrentKeyboardInputSource()) else {
@@ -3333,7 +3438,8 @@ impl AppNotifications {
         let centers = vec![workspace_center, distributed];
         let register: unsafe extern "C" fn(ObjcRef, ObjcRef, ObjcRef, ObjcRef, ObjcRef, ObjcRef) =
             unsafe { std::mem::transmute(objc_msgSend as *const ()) };
-        for (center, name, selector) in [
+        let mut specs: Vec<(ObjcRef, AxValue, &std::ffi::CStr)> = Vec::with_capacity(3);
+        let entries: &[(ObjcRef, &str, &std::ffi::CStr)] = &[
             (
                 workspace_center,
                 "NSWorkspaceDidActivateApplicationNotification",
@@ -3344,14 +3450,30 @@ impl AppNotifications {
                 "com.apple.Carbon.TISNotifySelectedKeyboardInputSourceChanged",
                 c"layoutChanged:",
             ),
+            #[cfg(feature = "native-smoke")]
             (
                 distributed,
                 WHATSAPP_DIAGNOSTIC_NOTIFICATION,
                 c"diagnosticRequested:",
             ),
-        ] {
-            let native = AxValue::string(name)
-                .ok_or_else(|| anyhow!("Native notification name unavailable"))?;
+        ];
+        // Pre-allocate all notification names before registering any observer so an
+        // allocation failure cannot leave a registered observer pointing at freed context.
+        for &(center, name, selector) in entries {
+            let Some(native) = AxValue::string(name) else {
+                unsafe {
+                    object_setInstanceVariable(
+                        observer,
+                        c"_context".as_ptr(),
+                        std::ptr::null_mut(),
+                    );
+                    objc_release(observer);
+                }
+                return Err(anyhow!("Native notification name unavailable"));
+            };
+            specs.push((center, native, selector));
+        }
+        for (center, native, selector) in specs {
             unsafe {
                 register(
                     center,
@@ -3372,13 +3494,26 @@ impl AppNotifications {
 }
 impl Drop for AppNotifications {
     fn drop(&mut self) {
-        for &center in &self.centers {
-            unsafe { send1(center, c"removeObserver:", self.observer) };
-        }
-        unsafe {
-            object_setInstanceVariable(self.observer, c"_context".as_ptr(), std::ptr::null_mut());
-            objc_release(self.observer)
-        }
+        objc2::rc::autoreleasepool(|_| {
+            for &center in &self.centers {
+                if !center.is_null() {
+                    unsafe {
+                        let _: () = objc2::msg_send![
+                            center as *mut objc2::runtime::AnyObject,
+                            removeObserver: self.observer as *mut objc2::runtime::AnyObject
+                        ];
+                    }
+                }
+            }
+            unsafe {
+                object_setInstanceVariable(
+                    self.observer,
+                    c"_context".as_ptr(),
+                    std::ptr::null_mut(),
+                );
+                objc_release(self.observer)
+            }
+        });
         let _ = &self.context;
     }
 }
@@ -3687,11 +3822,11 @@ mod tests {
         selected.caret = 6;
         selected.selection_length = 8;
         assert!(matches!(
-            classify_emoji_readback(&before, &selected, &expected, true, 6, 8),
+            classify_selected_unicode_readback(&before, &selected, &expected, true, 6, 8),
             EditOutcome::Dispatched
         ));
         assert!(matches!(
-            classify_emoji_readback(&before, &selected, &expected, false, 6, 8),
+            classify_selected_unicode_readback(&before, &selected, &expected, false, 6, 8),
             EditOutcome::Indeterminate
         ));
         assert!(matches!(
@@ -3703,7 +3838,7 @@ mod tests {
         after.caret = 7;
         after.selection_length = 0;
         assert!(matches!(
-            classify_emoji_readback(&before, &after, &expected, true, 6, 8),
+            classify_selected_unicode_readback(&before, &after, &expected, true, 6, 8),
             EditOutcome::Applied(_)
         ));
         for changed in 0..5 {
@@ -3716,7 +3851,7 @@ mod tests {
                 _ => unrelated.can_replace_emoji = false,
             }
             assert!(matches!(
-                classify_emoji_readback(&before, &unrelated, &expected, true, 6, 8),
+                classify_selected_unicode_readback(&before, &unrelated, &expected, true, 6, 8),
                 EditOutcome::Indeterminate
             ));
         }

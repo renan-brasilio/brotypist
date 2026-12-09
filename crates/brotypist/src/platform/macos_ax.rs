@@ -114,6 +114,7 @@ pub mod ffi {
         pub fn CGEventPost(location: u32, event: Native);
         pub fn CGEventPostToPid(pid: i32, event: Native);
         pub fn CGEventSourceFlagsState(state: i32) -> u64;
+        pub fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
         pub fn CGPreflightPostEventAccess() -> bool;
         pub fn CGRequestListenEventAccess() -> bool;
         pub fn CGRequestPostEventAccess() -> bool;
@@ -280,14 +281,18 @@ impl Drop for AxValue {
     }
 }
 impl AxValue {
-    /// SAFETY: caller transfers one valid owned Core Foundation reference.
+    /// # Safety
+    ///
+    /// Caller transfers one valid owned Core Foundation reference.
     pub unsafe fn from_owned(raw: Raw) -> Option<Self> {
         Some(Self {
             raw: NonNull::new(raw.cast_mut())?,
             owner: PhantomData,
         })
     }
-    /// SAFETY: caller supplies a live borrowed CF reference; it is retained here.
+    /// # Safety
+    ///
+    /// Caller supplies a live borrowed CF reference; it is retained here.
     pub unsafe fn from_borrowed(raw: Raw) -> Option<Self> {
         if raw.is_null() {
             return None;
@@ -840,8 +845,9 @@ const NOTIFICATIONS: &[&str] = &[
     "AXMoved",
     "AXResized",
 ];
+type NotificationCallback = Box<dyn Fn(&str, u64)>;
 struct NotificationContext {
-    callback: Box<dyn Fn(&str, u64)>,
+    callback: NotificationCallback,
 }
 struct NotificationRegistration {
     element: AxElement,
@@ -888,7 +894,7 @@ pub struct AxObservation {
     context: Box<NotificationContext>,
 }
 impl AxObservation {
-    pub fn new(pid: i32, callback: Box<dyn Fn(&str, u64)>) -> Result<Self, AxError> {
+    pub fn new(pid: i32, callback: NotificationCallback) -> Result<Self, AxError> {
         let app = AxElement::application(pid).ok_or(AxError(-25200))?;
         let mut context = Box::new(NotificationContext { callback });
         let mut raw = std::ptr::null();

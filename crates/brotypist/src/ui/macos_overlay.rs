@@ -30,6 +30,10 @@ use std::{
     time::Instant,
 };
 
+mod writing_review;
+#[cfg(feature = "native-smoke")]
+pub(super) use writing_review::smoke as writing_review_smoke;
+
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGContextSetTextPosition(context: *const c_void, x: f64, y: f64);
@@ -172,8 +176,8 @@ impl PaintBinding {
         reporter: Option<&PaintReporter>,
         required: u16,
     ) {
-        if let (Some(identity), Some(reporter)) = (identity, reporter) {
-            if required != 0 {
+        if let (Some(identity), Some(reporter)) = (identity, reporter)
+            && required != 0 {
                 if self.0.borrow().as_ref().is_some_and(|batch| {
                     batch.identity == identity
                         && batch.required == required
@@ -191,7 +195,6 @@ impl PaintBinding {
                 })));
                 return;
             }
-        }
         self.clear();
     }
     fn snapshot(&self) -> Option<Rc<PaintBatch>> {
@@ -412,7 +415,7 @@ define_class!(
                 let attributes=NSDictionary::from_slices(&[unsafe{NSFontAttributeName},color_key], &[&*self.ivars().font as &AnyObject,&*from_context as &AnyObject]);
                 unsafe{let color:*mut objc2_core_graphics::CGColor=msg_send![&*run.color,CGColor];CGContextSetFillColorWithColor(cg,color.cast());}
                 let attributed=unsafe {NSAttributedString::new_with_attributes(&NSString::from_str(&run.text),&attributes)};
-                let line=unsafe {CTLine::with_attributed_string((&*attributed).as_ref())};
+                let line=unsafe {CTLine::with_attributed_string((*attributed).as_ref())};
                 unsafe {CGContextSetTextPosition(cg,run.x,self.ivars().baseline);CTLineDraw(&*line as *const _ as *const c_void,cg);}
             }
             unsafe { CGContextRestoreGState(cg); }
@@ -458,7 +461,7 @@ fn width(font: &NSFont, text: &str) -> f64 {
     let attrs = NSDictionary::from_slices(&[unsafe { NSFontAttributeName }], &[font as &AnyObject]);
     let text =
         unsafe { NSAttributedString::new_with_attributes(&NSString::from_str(text), &attrs) };
-    let line = unsafe { CTLine::with_attributed_string((&*text).as_ref()) };
+    let line = unsafe { CTLine::with_attributed_string((*text).as_ref()) };
     unsafe {
         line.typographic_bounds(
             std::ptr::null_mut(),
@@ -646,7 +649,11 @@ fn resolve_font(
     }
     Ok(font)
 }
-fn fit_text<'a>(text: &'a str, available: f64, measure: impl Fn(&str) -> f64) -> &'a str {
+/// Padding and spacing for a suggestion previewed below a full row.
+const OVERFLOW_PAD_X: f64 = 5.0;
+const OVERFLOW_PAD_Y: f64 = 2.0;
+const OVERFLOW_GAP: f64 = 3.0;
+fn fit_text(text: &str, available: f64, measure: impl Fn(&str) -> f64) -> &str {
     if !available.is_finite() || available <= 0. || text.is_empty() {
         return "";
     }
@@ -783,6 +790,8 @@ pub struct OverlayOwner {
     paint_reporter: Option<PaintReporter>,
     ghost_paint: Rc<PaintBinding>,
     chooser_paint: Rc<PaintBinding>,
+    writing_review: writing_review::Overlay,
+    last_chooser_region: Option<ChooserHitRegion>,
     closed: bool,
 }
 impl OverlayOwner {
@@ -850,6 +859,8 @@ impl OverlayOwner {
             paint_reporter: None,
             ghost_paint: Rc::default(),
             chooser_paint: Rc::default(),
+            writing_review: writing_review::Overlay::new(mtm),
+            last_chooser_region: None,
             closed: false,
         };
         this.environment = this.environment_signature();
@@ -1019,13 +1030,16 @@ impl OverlayOwner {
     }
     fn place_accessory(&mut self) {
         let anchor = self.docs.or(self.caret).or(self.field);
-        if self.show_accessory {
-            if let Some(frame) = anchor.and_then(|r| position(self.mtm, r, 24., 24., true)) {
-                self.accessory.setFrame_display(frame, true);
-                self.accessory.orderFrontRegardless();
+        if self.show_accessory
+            && let Some(frame) = anchor.and_then(|r| position(self.mtm, r, 24., 24., true)) {
+                if self.accessory.frame() != frame {
+                    self.accessory.setFrame_display(frame, true);
+                }
+                if !visible(&self.accessory) {
+                    self.accessory.orderFrontRegardless();
+                }
                 return;
             }
-        }
         self.accessory.orderOut(None);
     }
     fn clear(&mut self, hide: bool, panel: Option<&str>) {
@@ -1044,6 +1058,7 @@ impl OverlayOwner {
             self.chooser_event = None;
         }
         if hide {
+            self.writing_review.clear();
             self.caret = None;
             self.field = None;
             self.docs = None;
@@ -1078,8 +1093,11 @@ impl OverlayOwner {
             self.ghost.orderOut(None);
             self.chooser.orderOut(None);
             self.accessory.orderOut(None);
+            self.writing_review.clear();
         }
         match event["type"].as_str().unwrap_or("") {
+            "writing_review" => self.writing_review.present(event),
+            "writing_review_clear" => self.writing_review.clear(),
             "clear" => self.clear(
                 event["hide_accessory"].as_bool().unwrap_or(false),
                 event["panel"].as_str(),
@@ -1138,11 +1156,10 @@ impl OverlayOwner {
                     if let Some(c) = Self::ack(event, String::new(), mode) {
                         commands.push(c);
                     }
-                    if !choices.is_empty() && choice_mode != mode {
-                        if let Some(c) = Self::ack(event, String::new(), choice_mode) {
+                    if !choices.is_empty() && choice_mode != mode
+                        && let Some(c) = Self::ack(event, String::new(), choice_mode) {
                             commands.push(c);
                         }
-                    }
                     return Ok(commands);
                 }
                 self.docs = None;
@@ -1347,7 +1364,11 @@ impl OverlayOwner {
             self.chooser_state = Some((identity, text));
         }
         self.chooser_event = Some(event.clone());
-        publish_chooser_hit_region(self.choice_targets());
+        let region = self.choice_targets();
+        if region != self.last_chooser_region {
+            self.last_chooser_region = region;
+            publish_chooser_hit_region(region);
+        }
         if let Some(c) = Self::ack(
             event,
             self.chooser_state
@@ -1439,6 +1460,18 @@ impl OverlayOwner {
             } else {
                 fit_text(text, available, |s| width(&font, s))
             };
+            // At the end of a full row the next word wraps. Preview it in a
+            // bubble under the row instead of hiding the suggestion; only the
+            // words drawn there are acknowledged and therefore acceptable.
+            let overflow = drawn.is_empty()
+                && mode == "completion"
+                && advance.is_empty()
+                && render.suffix.trim().is_empty();
+            let drawn = if overflow {
+                fit_text(text, cw - 2. * OVERFLOW_PAD_X, |s| width(&font, s))
+            } else {
+                drawn
+            };
             if drawn.is_empty() {
                 return Err(GhostRejection::NoWholeWordFits);
             }
@@ -1446,7 +1479,7 @@ impl OverlayOwner {
             if let Some(geometry) = diagnostic.as_mut() {
                 geometry.drawn_width = Some(ghost_width);
             }
-            let right = x + gap + ghost_width + render.suffix_width;
+            let mut right = x + gap + ghost_width + render.suffix_width;
             let displaced = !render.suffix.trim().is_empty();
             let mut top = render.baseline - render.ascent;
             let mut bottom = render.baseline + render.descent;
@@ -1454,15 +1487,36 @@ impl OverlayOwner {
                 top = top.min(caret[1]);
                 bottom = bottom.max(caret[1] + caret[3]);
             }
-            if let Some(geometry) = diagnostic.as_mut() {
-                geometry.glyph_bounds = Some([left, top, right - left, bottom - top]);
-            }
-            if left < cx || right > cx + cw + 0.5 || top < cy || bottom > cy + ch + 1. {
-                return Err(GhostRejection::ClipBounds);
-            }
             let screens = NSScreen::screens(self.mtm);
             let first = screens.firstObject().ok_or(GhostRejection::NoScreens)?;
             let origin_top = first.frame().origin.y + first.frame().size.height;
+            // Glyph baseline inside the drawn surface, in host (top-down) points.
+            let mut glyph_baseline = render.baseline;
+            if overflow {
+                let height = render.ascent + render.descent + 2. * OVERFLOW_PAD_Y;
+                left = cx;
+                right = cx + ghost_width + 2. * OVERFLOW_PAD_X;
+                let below = render.baseline + render.descent + OVERFLOW_GAP;
+                let fits = |top: f64| {
+                    let frame = rect([left, origin_top - top - height, right - left, height]);
+                    screens.iter().any(|s| contains_rect(s.visibleFrame(), frame))
+                };
+                top = if fits(below) {
+                    below
+                } else {
+                    render.baseline - render.ascent - OVERFLOW_GAP - height
+                };
+                bottom = top + height;
+                glyph_baseline = top + OVERFLOW_PAD_Y + render.ascent;
+            }
+            if let Some(geometry) = diagnostic.as_mut() {
+                geometry.glyph_bounds = Some([left, top, right - left, bottom - top]);
+            }
+            if !overflow
+                && (left < cx || right > cx + cw + 0.5 || top < cy || bottom > cy + ch + 1.)
+            {
+                return Err(GhostRejection::ClipBounds);
+            }
             let cocoa_bottom = origin_top - bottom;
             let screen = screens
                 .iter()
@@ -1531,12 +1585,8 @@ impl OverlayOwner {
             }
             let workspace = NSWorkspace::sharedWorkspace();
             let contrast = workspace.accessibilityDisplayShouldIncreaseContrast();
-            let color = if let (Some(ink), Some(bg)) = (render.text_rgb, render.background_rgb) {
-                let share = if contrast { 0.6 } else { 0.42 };
-                rgb(std::array::from_fn(|i| bg[i] + (ink[i] - bg[i]) * share))
-            } else {
-                let dark = self
-                    .ghost
+            let dark_appearance = || {
+                self.ghost
                     .effectiveAppearance()
                     .bestMatchFromAppearancesWithNames(&objc2_foundation::NSArray::from_slice(&[
                         unsafe { NSAppearanceNameAqua },
@@ -1544,7 +1594,14 @@ impl OverlayOwner {
                     ]))
                     .is_some_and(|n| {
                         n.to_string() == unsafe { NSAppearanceNameDarkAqua }.to_string()
-                    });
+                    })
+            };
+            let mut dark_cached: Option<bool> = None;
+            let color = if let (Some(ink), Some(bg)) = (render.text_rgb, render.background_rgb) {
+                let share = if contrast { 0.6 } else { 0.42 };
+                rgb(std::array::from_fn(|i| bg[i] + (ink[i] - bg[i]) * share))
+            } else {
+                let dark = *dark_cached.get_or_insert_with(dark_appearance);
                 rgb(match (dark, contrast) {
                     (true, true) => [154. / 255., 156. / 255., 163. / 255.],
                     (false, true) => [110. / 255., 112. / 255., 120. / 255.],
@@ -1552,14 +1609,29 @@ impl OverlayOwner {
                     _ => [162. / 255., 164. / 255., 170. / 255.],
                 })
             };
-            let baseline = dy + bottom - render.baseline;
-            let gx = dx + x - left + gap;
+            let baseline = dy + bottom - glyph_baseline;
+            let gx = if overflow {
+                dx + OVERFLOW_PAD_X
+            } else {
+                dx + x - left + gap
+            };
             let mut runs = vec![DrawRun {
                 text: drawn.into(),
                 x: gx,
                 color: color.clone(),
             }];
             let mut fills = Vec::new();
+            if overflow {
+                let fallback = if *dark_cached.get_or_insert_with(dark_appearance) {
+                    [0.17, 0.17, 0.18]
+                } else {
+                    [0.96, 0.96, 0.97]
+                };
+                fills.push((
+                    rect([dx, dy, right - left, bottom - top]),
+                    rgb(render.background_rgb.unwrap_or(fallback)),
+                ));
+            }
             if displaced {
                 fills.push((
                     rect([dx + x - left, dy, right - x, bottom - top]),
@@ -1632,32 +1704,31 @@ impl OverlayOwner {
             self.ghost.orderOut(None);
             self.chooser.orderOut(None);
             self.accessory.orderOut(None);
+            self.writing_review.clear();
         }
         // Revoke stale authority immediately when native visibility/Space is lost.
         // A subsequent same-content event retries rendering rather than caching refusal.
         if !visible(&self.ghost) {
             self.ghost_paint.clear();
-            if let Some((_, text)) = self.ghost_state.as_mut() {
-                if !text.is_empty() {
+            if let Some((_, text)) = self.ghost_state.as_mut()
+                && !text.is_empty() {
                     text.clear();
-                    if let Some(event) = &self.ghost_event {
-                        if let Some(c) = Self::ack(
+                    if let Some(event) = &self.ghost_event
+                        && let Some(c) = Self::ack(
                             event,
                             String::new(),
                             event["mode"].as_str().unwrap_or("completion"),
                         ) {
                             commands.push(c);
                         }
-                    }
                 }
-            }
         }
         if !visible(&self.chooser) {
             self.chooser_paint.clear();
             self.target.revoke_choices();
             publish_chooser_hit_region(None);
-            if let Some((_, text)) = self.chooser_state.as_mut() {
-                if !text.is_empty() {
+            if let Some((_, text)) = self.chooser_state.as_mut()
+                && !text.is_empty() {
                     text.clear();
                     if let Some(event) = &self.chooser_event {
                         let mode = event["mode"].as_str().unwrap_or("completion");
@@ -1671,9 +1742,13 @@ impl OverlayOwner {
                         }
                     }
                 }
-            }
         }
-        publish_chooser_hit_region(self.choice_targets());
+        let region = self.choice_targets();
+        if region != self.last_chooser_region {
+            self.last_chooser_region = region;
+            publish_chooser_hit_region(region);
+        }
+        commands.extend(self.writing_review.tick());
         for command in self.target.ivars().queue.take() {
             if let Command::Action(Action::Choice(index)) = &command {
                 let buttons = self.target.ivars().buttons.borrow();
@@ -1697,6 +1772,7 @@ impl OverlayOwner {
     pub fn close(&mut self) -> Result<()> {
         if !self.closed {
             self.clear(true, None);
+            self.writing_review.close();
             self.target.ivars().menu.take();
             self.target.ivars().queue.borrow_mut().clear();
             unsafe {

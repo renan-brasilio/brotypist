@@ -117,8 +117,17 @@ fn measure_physical_memory() -> Option<u64> {
     None
 }
 
+/// The OS, BIOS/firmware and iGPU reserve part of physical RAM, so a machine
+/// advertising N GiB can report slightly less. A minimum counts as met at the
+/// advertised amount minus a 10% reservation tolerance; labels stay exact.
+fn minimum_memory_threshold(required: u64) -> u64 {
+    required.saturating_sub(required / 10)
+}
+
 pub fn recommended_preset(memory: Option<u64>) -> &'static ModelPreset {
-    get_preset(if memory.is_some_and(|bytes| bytes < 8 * 1024_u64.pow(3)) {
+    get_preset(if memory.is_some_and(|bytes| {
+        bytes < minimum_memory_threshold(8 * 1024_u64.pow(3))
+    }) {
         "balanced"
     } else {
         DEFAULT_PRESET
@@ -127,7 +136,7 @@ pub fn recommended_preset(memory: Option<u64>) -> &'static ModelPreset {
 }
 pub fn model_availability(preset: &ModelPreset, memory: Option<u64>) -> Option<String> {
     memory
-        .filter(|bytes| *bytes < preset.minimum_memory_bytes)
+        .filter(|bytes| *bytes < minimum_memory_threshold(preset.minimum_memory_bytes))
         .map(|_| {
             format!(
                 "Requires at least {} of physical memory.",
@@ -378,6 +387,7 @@ impl DownloadCancellation {
     }
 }
 
+#[cfg(test)]
 fn digest_file(path: &Path, cancel: &DownloadCancellation) -> Result<String> {
     let mut source = File::open(path)?;
     let mut digest = Sha256::new();
@@ -415,12 +425,14 @@ pub fn download_model(
     cancel.check()?;
     crate::paths::private_directory(target.parent().context("Model has no storage directory")?)?;
     progress(0, preset.size_bytes);
-    if is_installed(preset) && digest_file(&target, cancel)? == preset.sha256 {
-        cancel.check()?;
+    if verify_catalogue_file(preset, &target, cancel).is_ok() {
         progress(preset.size_bytes, preset.size_bytes);
         cancel.check()?;
         return Ok(target);
     }
+    // verify_catalogue_file swallows a cancellation error into is_ok(); re-check
+    // so a cancelled call errors instead of falling through to a network download.
+    cancel.check()?;
     let url = format!(
         "https://huggingface.co/{}/resolve/{}/{}",
         preset.repo, preset.revision, preset.filename
@@ -449,6 +461,10 @@ async fn download_to(
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.url().scheme() != "https" {
                 attempt.error("Refusing a non-HTTPS model download redirect.")
+            } else if !attempt.url().username().is_empty() || attempt.url().password().is_some() {
+                attempt.error("Refusing a model download redirect that embeds credentials.")
+            } else if attempt.url().host_str().is_none() {
+                attempt.error("Refusing a model download redirect without a host.")
             } else if attempt.previous().len() >= 10 {
                 attempt.error("Too many model download redirects.")
             } else {
@@ -458,7 +474,11 @@ async fn download_to(
         .build()?;
     let mut response = tokio::select! {
         _ = cancel.cancelled() => { cancel.check()?; unreachable!() },
-        result = client.get(url).send() => result?.error_for_status()?,
+        result = tokio::time::timeout(Duration::from_secs(30), client.get(url).send()) => {
+            result
+                .context("Model download timed out waiting for response headers")??
+                .error_for_status()?
+        }
     };
     let parent = target.parent().context("Model target has no parent")?;
     let mut staging = tempfile::Builder::new()
@@ -466,6 +486,7 @@ async fn download_to(
         .tempfile_in(parent)?;
     let mut digest = Sha256::new();
     let mut count = 0_u64;
+    let mut reported = 0_u64;
     loop {
         cancel.check()?;
         let next = tokio::select! {
@@ -489,7 +510,12 @@ async fn download_to(
             );
             digest.update(part);
             staging.write_all(part)?;
-            progress(count, preset.size_bytes);
+            // 64 KiB steps would fire ~290k callbacks for a multi-GB model;
+            // report at most once per 256 KiB, plus the final completed count.
+            if count - reported >= 256 * 1024 || count == preset.size_bytes {
+                progress(count, preset.size_bytes);
+                reported = count;
+            }
         }
     }
     cancel.check()?;
@@ -500,6 +526,11 @@ async fn download_to(
         .persist(target)
         .map_err(|e| e.error)
         .context("Could not atomically install verified model")?;
+    #[cfg(unix)]
+    {
+        // A crash right after persist must not lose the model's directory entry.
+        std::fs::File::open(parent)?.sync_all()?;
+    }
     Ok(())
 }
 
@@ -859,10 +890,12 @@ mod tests {
     fn fractional_memory_requirements_keep_byte_exact_eligibility() {
         let mut preset = get_preset("gemma4-e2b").unwrap().clone();
         preset.minimum_memory_bytes = 9_126_805_504;
-        let warning = model_availability(&preset, Some(9_126_805_503)).unwrap();
+        let threshold = minimum_memory_threshold(preset.minimum_memory_bytes);
+        assert_eq!(threshold, 8_214_124_954);
+        let warning = model_availability(&preset, Some(threshold - 1)).unwrap();
         assert!(warning.contains("8.50 GiB"));
-        assert!(model_availability(&preset, Some(9_126_805_504)).is_none());
-        assert!(model_availability(&preset, Some(9_126_805_505)).is_none());
+        assert!(model_availability(&preset, Some(threshold)).is_none());
+        assert!(model_availability(&preset, Some(threshold + 1)).is_none());
         assert!(model_availability(&preset, None).is_none());
 
         preset.minimum_memory_bytes = 0;
@@ -875,9 +908,31 @@ mod tests {
     fn capacity_policy_distinguishes_unknown_and_low_memory() {
         assert_eq!(recommended_preset(None).id, "gemma4-e2b");
         assert_eq!(recommended_preset(Some(4 * 1024_u64.pow(3))).id, "balanced");
-        assert_eq!(recommended_preset(Some(8_589_934_591)).id, "balanced");
+        assert_eq!(recommended_preset(Some(7_000_000_000)).id, "balanced");
+        assert_eq!(
+            recommended_preset(Some(minimum_memory_threshold(8 * 1024_u64.pow(3)) - 1)).id,
+            "balanced"
+        );
+        assert_eq!(
+            recommended_preset(Some(minimum_memory_threshold(8 * 1024_u64.pow(3)))).id,
+            "gemma4-e2b"
+        );
         assert_eq!(recommended_preset(Some(8_589_934_592)).id, "gemma4-e2b");
-        assert_eq!(recommended_preset(Some(8_589_934_593)).id, "gemma4-e2b");
+        // Realistic OS-usable physical RAM on 8/16/32 GiB Linux and Windows PCs.
+        assert_eq!(recommended_preset(Some(7_800_000_000)).id, "gemma4-e2b");
+        assert!(
+            model_availability(get_preset("gemma4-e2b").unwrap(), Some(7_800_000_000)).is_none()
+        );
+        assert!(
+            model_availability(get_preset("gemma4-e4b").unwrap(), Some(15_800_000_000)).is_none()
+        );
+        assert!(
+            model_availability(get_preset("gemma4-e4b").unwrap(), Some(15_200_000_000)).is_some()
+        );
+        assert!(
+            model_availability(get_preset("gemma4-26b-a4b").unwrap(), Some(31_800_000_000))
+                .is_none()
+        );
         assert!(
             model_availability(get_preset("gemma3-1b").unwrap(), Some(3 * 1024_u64.pow(3)))
                 .is_some()

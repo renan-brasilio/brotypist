@@ -1,14 +1,19 @@
 //! The exact shared trust/transaction source, linked without the application or llama.cpp.
 //! Unit coverage lives in the application library; this binary has a separate relocation smoke.
+#[allow(dead_code)]
 #[path = "../../brotypist/src/paths.rs"]
 pub mod paths;
+#[allow(dead_code)]
 #[path = "../../brotypist/src/unicode_compat.rs"]
 pub mod unicode_compat;
+#[allow(dead_code)]
 #[path = "../../brotypist/src/update_install.rs"]
 pub mod update_install;
+#[allow(dead_code)]
 #[path = "../../brotypist/src/update_keys.rs"]
 pub mod update_keys;
-#[path = "../../brotypist/src/updates.rs"]
+#[allow(dead_code)]
+#[path = "../../brotypist/src/update_manifest.rs"]
 pub mod updates;
 
 fn main() {

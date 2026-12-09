@@ -67,6 +67,11 @@ pub fn smoke(output: &std::path::Path) -> Result<i32> {
 pub fn capture_layout(output: &std::path::Path) -> Result<i32> {
     objc2::rc::autoreleasepool(|_| macos_smoke::capture_layout(output))
 }
+#[cfg(feature = "native-smoke")]
+pub fn writing_review_smoke() -> Result<i32> {
+    objc2::rc::autoreleasepool(|_| macos_overlay::writing_review_smoke())?;
+    Ok(0)
+}
 /// Explicitly authorized, isolated owned-widget acceptance using a loopback model fixture.
 /// Unlike `smoke`, this never starts the resident shell or a global native bridge.
 #[cfg(feature = "native-smoke")]
@@ -210,13 +215,14 @@ fn value_action(mut action: UiAction, value: Value) -> UiAction {
     }
     action
 }
+type ToggleCallback = Box<dyn Fn(bool)>;
 struct DelegateIvars {
     queue: Rc<RefCell<UiQueue>>,
     bindings: Rc<RefCell<BTreeMap<isize, Binding>>>,
     next: Cell<isize>,
     no_tray: Cell<bool>,
-    suspend: RefCell<Option<Box<dyn Fn(bool)>>>,
-    menu_notice: RefCell<Option<Box<dyn Fn(bool)>>>,
+    suspend: RefCell<Option<ToggleCallback>>,
+    menu_notice: RefCell<Option<ToggleCallback>>,
     diagnostic_requested: Cell<bool>,
 }
 define_class!(
@@ -240,8 +246,23 @@ define_class!(
     self.ivars().queue.borrow_mut().pending.push_back(if let Some(value)=value{value_action(binding.action,value)}else{binding.action});
    }
   }
-  #[unsafe(method(menuWillOpen:))] fn menu_open(&self,_menu:&AnyObject){let first={let mut queue=self.ivars().queue.borrow_mut();queue.tracking+=1;queue.tracking==1};if first{if let Some(suspend)=self.ivars().suspend.borrow().as_ref(){suspend(true);}if let Some(notice)=self.ivars().menu_notice.borrow().as_ref(){notice(true);}}}
-  #[unsafe(method(menuDidClose:))] fn menu_close(&self,_menu:&AnyObject){let remaining={let mut q=self.ivars().queue.borrow_mut();q.tracking=q.tracking.saturating_sub(1);if q.tracking==0{q.resume_shortcuts=true;}q.tracking};if remaining==0{if let Some(notice)=self.ivars().menu_notice.borrow().as_ref(){notice(false);}}}
+  #[unsafe(method(menuWillOpen:))]
+  fn menu_open(&self, _menu: &AnyObject) {
+   let first = {
+    let mut queue = self.ivars().queue.borrow_mut();
+    queue.tracking += 1;
+    queue.tracking == 1
+   };
+   if first {
+    if let Some(suspend) = self.ivars().suspend.borrow().as_ref() {
+     suspend(true);
+    }
+    if let Some(notice) = self.ivars().menu_notice.borrow().as_ref() {
+     notice(true);
+    }
+   }
+  }
+  #[unsafe(method(menuDidClose:))] fn menu_close(&self,_menu:&AnyObject){let remaining={let mut q=self.ivars().queue.borrow_mut();q.tracking=q.tracking.saturating_sub(1);if q.tracking==0{q.resume_shortcuts=true;}q.tracking};if remaining==0&& let Some(notice)=self.ivars().menu_notice.borrow().as_ref(){notice(false);}}
   #[unsafe(method(windowDidResize:))] fn resized(&self,_notification:&AnyObject){self.ivars().queue.borrow_mut().pending.push_back(UiAction::Resized);}
   #[unsafe(method(exportWhatsAppDiagnostic:))] fn export_diagnostic(&self,_notification:&AnyObject){self.ivars().diagnostic_requested.set(true);}
   #[unsafe(method(windowDidResignKey:))] fn resigned(&self,notification:&AnyObject){unsafe{let window:*mut AnyObject=msg_send![notification,object];let id:*mut NSString=msg_send![window,identifier];if !id.is_null(){self.ivars().queue.borrow_mut().pending.push_back(UiAction::Deactivated((&*id).to_string()));}}}
@@ -250,7 +271,7 @@ define_class!(
   #[unsafe(method(applicationShouldTerminate:))] fn terminate(&self,_app:&AnyObject)->usize{self.ivars().queue.borrow_mut().pending.push_back(UiAction::Quit);0}
   #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))] fn after_close(&self,_app:&AnyObject)->bool{false}
   #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))] fn reopen(&self,_app:&AnyObject,visible:bool)->bool{if !visible{self.ivars().queue.borrow_mut().pending.push_back(UiAction::Reopened);}true}
-  #[unsafe(method(application:openURLs:))] fn urls(&self,_app:&AnyObject,urls:&AnyObject){unsafe{let n:usize=msg_send![urls,count];for i in 0..n{let url:*mut AnyObject=msg_send![urls,objectAtIndex:i];let text:*mut NSString=msg_send![url,absoluteString];if !text.is_null(){if let Some(pane)=url_target(&(&*text).to_string()){self.ivars().queue.borrow_mut().pending.push_back(if pane=="welcome"{UiAction::Welcome}else{UiAction::Navigate(pane)});}}}}}
+  #[unsafe(method(application:openURLs:))] fn urls(&self,_app:&AnyObject,urls:&AnyObject){unsafe{let n:usize=msg_send![urls,count];for i in 0..n{let url:*mut AnyObject=msg_send![urls,objectAtIndex:i];let text:*mut NSString=msg_send![url,absoluteString];if !text.is_null()&& let Some(pane)=url_target(&(&*text).to_string()){self.ivars().queue.borrow_mut().pending.push_back(if pane=="welcome"{UiAction::Welcome}else{UiAction::Navigate(pane)});}}}}
  }
 );
 define_class!(#[unsafe(super=objc2_app_kit::NSView)] #[thread_kind=MainThreadOnly] pub(super) struct FlippedView;impl FlippedView{#[unsafe(method(isFlipped))] fn flipped(&self)->bool{true}});
@@ -479,7 +500,7 @@ fn url_target(text: &str) -> Option<String> {
     }
     let tail = url
         .path_segments()
-        .and_then(|s| s.filter(|s| !s.is_empty()).last())
+        .and_then(|mut s| s.rfind(|s| !s.is_empty()))
         .or(url.host_str())
         .unwrap_or("general");
     Some(canonical_pane(tail).unwrap_or("general").to_owned())
@@ -1232,6 +1253,7 @@ impl Shell {
         } else if pane.is_some() || this.status_item.is_none() {
             this.navigate(pane.unwrap_or("general"))?;
         }
+        #[cfg(feature = "native-smoke")]
         unsafe {
             let center: *mut AnyObject = msg_send![
                 AnyClass::get(c"NSDistributedNotificationCenter").unwrap(),
@@ -2431,15 +2453,14 @@ impl Shell {
         if let Err(e) = self.overlay.close() {
             failures.push(format!("Overlay: {e}"))
         }
-        if self.handoff.is_none() {
-            if let Err(e) = self.updates.close() {
+        if self.handoff.is_none()
+            && let Err(e) = self.updates.close() {
                 if e.to_string().contains("Finishing cancellation") {
                     pending = true
                 } else {
                     failures.push(format!("Updates: {e}"));
                 }
             }
-        }
         if !failures.is_empty() {
             return self.cleanup_failed(failures);
         }
@@ -2448,11 +2469,10 @@ impl Shell {
             return Ok(());
         }
         // Both services outlive all context and model readers.
-        if let Some(sampler) = self.sampler.as_mut() {
-            if let Err(e) = sampler.stop() {
+        if let Some(sampler) = self.sampler.as_mut()
+            && let Err(e) = sampler.stop() {
                 failures.push(format!("Power sampling: {e}"));
             }
-        }
         if let Err(e) = self.power.borrow_mut().close() {
             failures.push(format!("Power UI: {e}"))
         }
@@ -2490,13 +2510,11 @@ impl Shell {
         if self.kit.queue.borrow().tracking > 0 {
             return Ok(());
         }
-        if let Some(clipboard) = &self.clipboard {
-            if let Err(error) = clipboard.poll() {
-                if !self.quitting {
+        if let Some(clipboard) = &self.clipboard
+            && let Err(error) = clipboard.poll()
+                && !self.quitting {
                     return Err(error);
                 }
-            }
-        }
         loop {
             let action = self.kit.queue.borrow_mut().pending.pop_front();
             let Some(action) = action else { break };
@@ -2980,6 +2998,25 @@ pub fn launch(config: Config, options: LaunchOptions) -> Result<i32> {
     }
     Ok(0)
 }
+fn install_source_icon(app: &AnyObject) {
+    // Packaged adaptive artwork belongs to macOS. Only source launches need this fallback.
+    unsafe {
+        let bundle: *mut AnyObject = msg_send![AnyClass::get(c"NSBundle").unwrap(), mainBundle];
+        let adaptive: *mut AnyObject =
+            msg_send![bundle,objectForInfoDictionaryKey:&*NSString::from_str("CFBundleIconName")];
+        if !adaptive.is_null() {
+            return;
+        }
+        let bytes = include_bytes!("../../assets/app.icns");
+        let data: *mut AnyObject = msg_send![AnyClass::get(c"NSData").unwrap(),dataWithBytes:bytes.as_ptr().cast::<std::ffi::c_void>(),length:bytes.len()];
+        let image: *mut AnyObject = msg_send![AnyClass::get(c"NSImage").unwrap(), alloc];
+        let image: *mut AnyObject = msg_send![image,initWithData:data];
+        if let Some(image) = Retained::from_raw(image) {
+            let _: () = msg_send![app,setApplicationIconImage:&*image];
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3040,24 +3077,5 @@ mod tests {
             Some("domain:example.com".into())
         );
         assert_eq!(scope_key("", "example.com"), None);
-    }
-}
-
-fn install_source_icon(app: &AnyObject) {
-    // Packaged adaptive artwork belongs to macOS. Only source launches need this fallback.
-    unsafe {
-        let bundle: *mut AnyObject = msg_send![AnyClass::get(c"NSBundle").unwrap(), mainBundle];
-        let adaptive: *mut AnyObject =
-            msg_send![bundle,objectForInfoDictionaryKey:&*NSString::from_str("CFBundleIconName")];
-        if !adaptive.is_null() {
-            return;
-        }
-        let bytes = include_bytes!("../../assets/app.icns");
-        let data: *mut AnyObject = msg_send![AnyClass::get(c"NSData").unwrap(),dataWithBytes:bytes.as_ptr().cast::<std::ffi::c_void>(),length:bytes.len()];
-        let image: *mut AnyObject = msg_send![AnyClass::get(c"NSImage").unwrap(), alloc];
-        let image: *mut AnyObject = msg_send![image,initWithData:data];
-        if let Some(image) = Retained::from_raw(image) {
-            let _: () = msg_send![app,setApplicationIconImage:&*image];
-        }
     }
 }

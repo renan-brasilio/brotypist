@@ -3446,7 +3446,7 @@ fn capture_owned_acceptance(
                 let events = choice_offer(
                     &controller,
                     &mut overlay,
-                    &fixture,
+                    fixture,
                     vec!["short".into(), "W".repeat(120), later.into()],
                     selection.length != 0,
                     None,
@@ -3553,7 +3553,7 @@ fn capture_owned_acceptance(
                 let mut events = choice_wait(
                     &controller,
                     &mut overlay,
-                    &fixture,
+                    fixture,
                     "emoji",
                     Some(&mut receipts),
                 )?;
@@ -3576,7 +3576,7 @@ fn capture_owned_acceptance(
                     "{name}: local emoji ordering/singleton count changed"
                 );
                 let drawn = lifecycle_barrier_receipts(
-                    &controller, &mut overlay, &fixture, &mut events, Some(&mut receipts),
+                    &controller, &mut overlay, fixture, &mut events, Some(&mut receipts),
                     |events, diagnostics| {
                         events.iter().rev()
                             .find(|event| event["type"] == "suggestion")
@@ -3693,13 +3693,13 @@ fn capture_owned_acceptance(
                     vec!["short".into(), "W".repeat(120), "later".into()]
                 };
                 if case == "stale-view" {
-                    choice_completion(&controller, &mut overlay, &fixture)?;
+                    choice_completion(&controller, &mut overlay, fixture)?;
                 }
                 let mut receipts = Vec::new();
                 let events = choice_offer(
                     &controller,
                     &mut overlay,
-                    &fixture,
+                    fixture,
                     offered,
                     false,
                     Some(&mut receipts),
@@ -3761,11 +3761,11 @@ fn capture_owned_acceptance(
                     );
                     let revision = host.borrow().revision;
                     let replacement_completion =
-                        choice_completion(&controller, &mut overlay, &fixture)?;
+                        choice_completion(&controller, &mut overlay, fixture)?;
                     let newer = choice_offer(
                         &controller,
                         &mut overlay,
-                        &fixture,
+                        fixture,
                         vec!["current".into(), "W".repeat(120), "  newer  today".into()],
                         false,
                         None,
@@ -3975,11 +3975,11 @@ fn capture_owned_acceptance(
                 host.borrow_mut().seed(0, "Draft ", NSRange::new(6, 0))?;
                 choice_pump(&controller, &mut overlay)?;
                 let edits = host.borrow().edits;
-                let mut events = choice_completion(&controller, &mut overlay, &fixture)?;
+                let mut events = choice_completion(&controller, &mut overlay, fixture)?;
                 events.extend(choice_offer(
                     &controller,
                     &mut overlay,
-                    &fixture,
+                    fixture,
                     vec!["short".into(), "W".repeat(120), "later".into()],
                     false,
                     None,
@@ -4043,13 +4043,13 @@ fn capture_owned_acceptance(
                 "Owned fixture did not use the real WorkerClient subprocess"
             );
             let wake =
-                capture_owned_wake(&controller, &mut overlay, &fixture, &host, &worker_counts)?;
+                capture_owned_wake(&controller, &mut overlay, fixture, &host, &worker_counts)?;
             let lifecycle = capture_owned_lifecycle(
                 app,
                 output,
                 &controller,
                 &mut overlay,
-                &fixture,
+                fixture,
                 &host,
                 &worker_counts,
             )?;
@@ -4073,8 +4073,8 @@ fn capture_owned_acceptance(
         Ok(())
     })();
     let served = fixture.as_mut().map(CompletionFixture::finish).transpose();
-    if owned_matrix_continue(&result).is_ok() && host.borrow().focused().is_some() {
-        if let Some(previous) = previous_key {
+    if owned_matrix_continue(&result).is_ok() && host.borrow().focused().is_some()
+        && let Some(previous) = previous_key {
             unsafe {
                 let active: bool = msg_send![app, isActive];
                 let visible: bool = msg_send![&*previous, isVisible];
@@ -4083,7 +4083,6 @@ fn capture_owned_acceptance(
                 }
             }
         }
-    }
     evidence["worker_stopped"] = json!(stopped.is_ok());
     evidence["worker_status_after_shutdown"] = controller.status();
     evidence["shutdown_error"] = json!(stopped.as_ref().err().map(|error| format!("{error:#}")));
@@ -6707,14 +6706,12 @@ fn welcome(shell: &mut Shell, receipt: &mut Value, output: &Path) -> Result<()> 
                 }
                 if budget.proceeded.is_some()
                     && let Some((before, generated, visible)) = shell.welcome.preview_offer()
-                {
-                    if let Some((insertion, expected)) =
+                    && let Some((insertion, expected)) =
                         preview_word_expectation(&before, &generated, &visible, &config)
                     {
                         offered = Some((before, generated, visible, insertion, expected));
                         break;
                     }
-                }
             }
             Ok(())
         })();

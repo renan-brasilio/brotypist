@@ -30,8 +30,13 @@ impl Default for TextIndex {
 }
 impl TextIndex {
     pub fn new(text: &str) -> Self {
-        let mut utf8 = Vec::new();
-        let mut utf16 = Vec::new();
+        let cap = if text.is_ascii() {
+            text.len() + 1
+        } else {
+            text.chars().count() + 1
+        };
+        let mut utf8 = Vec::with_capacity(cap);
+        let mut utf16 = Vec::with_capacity(cap);
         let mut units = 0;
         for (byte, c) in text.char_indices() {
             utf8.push(byte);
@@ -87,7 +92,13 @@ impl TextBuffer {
         self.0.index.get_or_init(|| TextIndex::new(&self.0.text))
     }
     pub fn scalar_len(&self) -> usize {
-        self.index().scalar_len()
+        if let Some(index) = self.0.index.get() {
+            index.scalar_len()
+        } else if self.0.text.is_ascii() {
+            self.0.text.len()
+        } else {
+            self.0.text.chars().count()
+        }
     }
     pub fn slice(&self, start: usize, length: usize) -> Option<&str> {
         self.get(self.index().scalar_range_to_utf8(start, length)?)
@@ -406,10 +417,9 @@ impl Snapshot {
         self.text.index()
     }
     pub fn valid_range(&self) -> bool {
-        self.text
-            .index()
-            .scalar_range_to_utf8(self.caret, self.selection_length)
-            .is_some()
+        self.caret
+            .checked_add(self.selection_length)
+            .is_some_and(|end| end <= self.text.len() && end <= self.text.scalar_len())
     }
     pub fn prefix(&self) -> &str {
         self.text.slice(0, self.caret).unwrap_or("")
@@ -435,7 +445,10 @@ impl Snapshot {
         self.text.slice(start, length).unwrap_or("")
     }
     pub fn line_suffix(&self) -> &str {
-        self.suffix().split(['\r', '\n']).next().unwrap_or("")
+        self.suffix()
+            .split(['\r', '\n', '\u{2028}', '\u{2029}'])
+            .next()
+            .unwrap_or("")
     }
     pub fn inline_safe(&self) -> bool {
         if self.protected || self.selection_length != 0 || !self.valid_range() {
@@ -481,8 +494,8 @@ impl Snapshot {
             && self.window_revision == other.window_revision
             && self.window_pid == other.window_pid
     }
-    /// A dispatched emoji may expose its exact selected range before the glyph arrives.
-    pub(crate) fn matches_pending_emoji_selection(
+    /// A dispatched Unicode replacement may expose its exact selected range before the new text arrives.
+    pub(crate) fn matches_pending_unicode_selection(
         &self,
         before: &Snapshot,
         start: usize,
@@ -762,7 +775,7 @@ mod tests {
         selected.caret = 6;
         selected.selection_length = 7;
         selected.caret_rect = Some([20., 30., 1., 18.]);
-        assert!(selected.matches_pending_emoji_selection(&before, 6, 7));
+        assert!(selected.matches_pending_unicode_selection(&before, 6, 7));
 
         for change in [
             "text",
@@ -799,7 +812,7 @@ mod tests {
                 _ => unreachable!(),
             }
             assert!(
-                !changed.matches_pending_emoji_selection(&before, 6, 7),
+                !changed.matches_pending_unicode_selection(&before, 6, 7),
                 "{change}"
             );
         }
@@ -807,19 +820,19 @@ mod tests {
             let mut changed = selected.clone();
             changed.caret = start;
             changed.selection_length = length;
-            assert!(!changed.matches_pending_emoji_selection(&before, start, length));
+            assert!(!changed.matches_pending_unicode_selection(&before, start, length));
         }
         let mut invalid_before = before.clone();
         invalid_before.caret = usize::MAX;
-        assert!(!selected.matches_pending_emoji_selection(&invalid_before, 6, 7));
+        assert!(!selected.matches_pending_unicode_selection(&invalid_before, 6, 7));
         invalid_before = before.clone();
         invalid_before.protected = true;
-        assert!(!selected.matches_pending_emoji_selection(&invalid_before, 6, 7));
+        assert!(!selected.matches_pending_unicode_selection(&invalid_before, 6, 7));
         before.can_replace = true;
         before.can_replace_emoji = false;
         selected.can_replace = true;
         selected.can_replace_emoji = false;
-        assert!(!selected.matches_pending_emoji_selection(&before, 6, 7));
+        assert!(!selected.matches_pending_unicode_selection(&before, 6, 7));
     }
 
     #[test]
