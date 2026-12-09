@@ -159,7 +159,15 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     }
     if msg == WM_PAINT {
         #[cfg(feature = "native-smoke")]
-        SMOKE_WM_PAINT_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        {
+            let n = SMOKE_WM_PAINT_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            eprintln!(
+                "[windows-overlay] WM_PAINT #{n} hwnd={:?} visible={} data={:#x}",
+                hwnd.0,
+                unsafe { IsWindowVisible(hwnd).as_bool() },
+                unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as usize
+            );
+        }
         unsafe {
             let data = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Paint;
             let mut ps = PAINTSTRUCT::default();
@@ -280,6 +288,13 @@ impl Overlay {
                 reporter: None,
             }));
             SetWindowLongPtrW(window, GWLP_USERDATA, paint as isize);
+            #[cfg(feature = "native-smoke")]
+            eprintln!(
+                "[windows-overlay] new hwnd={:?} paint={:#x} proc={:#x}",
+                window.0,
+                paint as usize,
+                procedure as *const () as usize
+            );
             Ok(Self {
                 window,
                 paint,
@@ -451,7 +466,25 @@ impl Overlay {
             #[cfg(feature = "native-smoke")]
             let hits_after_pos = SMOKE_WM_PAINT_HITS.load(std::sync::atomic::Ordering::Relaxed);
             let inval_ok = InvalidateRect(Some(self.window), None, true).as_bool();
+            let mut peek_before = MSG::default();
+            let has_paint_before = PeekMessageW(
+                &mut peek_before,
+                Some(self.window),
+                WM_PAINT,
+                WM_PAINT,
+                PM_NOREMOVE,
+            )
+            .as_bool();
             let update_ok = UpdateWindow(self.window).as_bool();
+            let mut peek_after = MSG::default();
+            let has_paint_after = PeekMessageW(
+                &mut peek_after,
+                Some(self.window),
+                WM_PAINT,
+                WM_PAINT,
+                PM_NOREMOVE,
+            )
+            .as_bool();
             #[cfg(feature = "native-smoke")]
             let hits_after_update = SMOKE_WM_PAINT_HITS.load(std::sync::atomic::Ordering::Relaxed);
             let painted = (*self.paint).painted.get();
@@ -460,17 +493,27 @@ impl Overlay {
             let userdata = GetWindowLongPtrW(self.window, GWLP_USERDATA);
             let mut client = RECT::default();
             let _ = GetClientRect(self.window, &mut client);
+            let mut wr = RECT::default();
+            let _ = GetWindowRect(self.window, &mut wr);
+            let wp = GetWindowLongPtrW(self.window, GWLP_WNDPROC) as usize;
+            let style = GetWindowLongPtrW(self.window, GWL_STYLE) as u32;
+            let exstyle = GetWindowLongPtrW(self.window, GWL_EXSTYLE) as u32;
             #[cfg(not(feature = "native-smoke"))]
             let (hits_before, hits_after_pos, hits_after_update) = (0usize, 0usize, 0usize);
             ensure!(
                 painted && visible && current_fg == self.foreground,
-                "Presentation refused (painted={painted}, visible={visible}, fg_match={}, fg={:?}, expected={:?}, inval={inval_ok}, update={update_ok}, hits={hits_before}/{hits_after_pos}/{hits_after_update}, userdata_match={}, client={}x{})",
+                "Presentation refused (hwnd={:?}, painted={painted}, visible={visible}, fg_match={}, fg={:?}, expected={:?}, inval={inval_ok}, peek={has_paint_before}/{has_paint_after}, update={update_ok}, hits={hits_before}/{hits_after_pos}/{hits_after_update}, userdata_match={}, client={}x{}, wr=({},{},{},{}), wp={wp:#x}, style={style:#x}, exstyle={exstyle:#x})",
+                self.window.0,
                 current_fg == self.foreground,
                 current_fg.0,
                 self.foreground.0,
                 userdata == self.paint as isize,
                 client.right - client.left,
-                client.bottom - client.top
+                client.bottom - client.top,
+                wr.left,
+                wr.top,
+                wr.right,
+                wr.bottom
             );
             Ok(text)
         }
