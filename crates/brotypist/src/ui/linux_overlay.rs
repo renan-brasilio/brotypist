@@ -1388,10 +1388,12 @@ impl Drop for WritingReviewOverlay {
     fn drop(&mut self) {
         self.clear();
         if let Some(surfaces) = &self.surfaces {
-            for (window, _, _) in &surfaces.strips {
-                window.destroy();
+            unsafe {
+                for (window, _, _) in &surfaces.strips {
+                    window.destroy();
+                }
+                surfaces.popup.destroy();
             }
-            surfaces.popup.destroy();
         }
     }
 }

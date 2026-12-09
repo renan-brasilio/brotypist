@@ -133,6 +133,10 @@ pub struct Overlay {
     dpi: u32,
     pub visible: String,
 }
+#[cfg(feature = "native-smoke")]
+static SMOKE_WM_PAINT_HITS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     // No panic may cross the system ABI into the window manager.
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
@@ -154,6 +158,8 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         return LRESULT(MA_NOACTIVATE as isize);
     }
     if msg == WM_PAINT {
+        #[cfg(feature = "native-smoke")]
+        SMOKE_WM_PAINT_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         unsafe {
             let data = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Paint;
             let mut ps = PAINTSTRUCT::default();
@@ -431,6 +437,8 @@ impl Overlay {
             (*self.paint).foreground = self.foreground;
             (*self.paint).painted.set(false);
             (*self.paint).diagnostic.set(diagnostic);
+            #[cfg(feature = "native-smoke")]
+            let hits_before = SMOKE_WM_PAINT_HITS.load(std::sync::atomic::Ordering::Relaxed);
             SetWindowPos(
                 self.window,
                 Some(HWND_TOPMOST),
@@ -440,17 +448,23 @@ impl Overlay {
                 tm.tmHeight,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             )?;
+            #[cfg(feature = "native-smoke")]
+            let hits_after_pos = SMOKE_WM_PAINT_HITS.load(std::sync::atomic::Ordering::Relaxed);
             let inval_ok = InvalidateRect(Some(self.window), None, true).as_bool();
             let update_ok = UpdateWindow(self.window).as_bool();
+            #[cfg(feature = "native-smoke")]
+            let hits_after_update = SMOKE_WM_PAINT_HITS.load(std::sync::atomic::Ordering::Relaxed);
             let painted = (*self.paint).painted.get();
             let visible = IsWindowVisible(self.window).as_bool();
             let current_fg = GetForegroundWindow();
             let userdata = GetWindowLongPtrW(self.window, GWLP_USERDATA);
             let mut client = RECT::default();
             let _ = GetClientRect(self.window, &mut client);
+            #[cfg(not(feature = "native-smoke"))]
+            let (hits_before, hits_after_pos, hits_after_update) = (0usize, 0usize, 0usize);
             ensure!(
                 painted && visible && current_fg == self.foreground,
-                "Presentation refused (painted={painted}, visible={visible}, fg_match={}, fg={:?}, expected={:?}, inval={inval_ok}, update={update_ok}, userdata_match={}, client={}x{})",
+                "Presentation refused (painted={painted}, visible={visible}, fg_match={}, fg={:?}, expected={:?}, inval={inval_ok}, update={update_ok}, hits={hits_before}/{hits_after_pos}/{hits_after_update}, userdata_match={}, client={}x{})",
                 current_fg == self.foreground,
                 current_fg.0,
                 self.foreground.0,
