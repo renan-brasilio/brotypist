@@ -422,7 +422,7 @@ impl HookOwner {
             .name("inklow-win-hook".into())
             .spawn(move || unsafe {
                 let mut message = MSG::default();
-                PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE); // force queue creation before ready ACK
+                let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE); // force queue creation before ready ACK
                 LOCAL.with(|local| {
                     *local.borrow_mut() = Some(Local {
                         shared: shared.clone(),

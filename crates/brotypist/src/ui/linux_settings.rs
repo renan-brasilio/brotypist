@@ -2020,6 +2020,7 @@ impl SettingsWindow {
                             "record_history",
                             "shortcuts",
                             "app_rules",
+                            "writing_review",
                         ]
                         .contains(&f.as_str())
                 })

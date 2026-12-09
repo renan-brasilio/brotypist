@@ -395,7 +395,7 @@ fn run(
         thread::Builder::new()
             .name("brotypist-x11-commands".into())
             .spawn(move || {
-                let mut wake = wake_write;
+                let wake = wake_write;
                 while let Ok(command) = rx.recv() {
                     if forward.send(command).is_err() {
                         break;

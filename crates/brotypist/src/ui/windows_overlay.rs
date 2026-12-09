@@ -322,7 +322,11 @@ impl Overlay {
                 self.visible = text.clone();
                 Ok(p.ack(text))
             }
-            Err(_) => {
+            Err(err) => {
+                #[cfg(feature = "native-smoke")]
+                eprintln!("[windows-overlay] present refused: {err:#}");
+                #[cfg(not(feature = "native-smoke"))]
+                let _ = err;
                 unsafe {
                     (*self.paint).diagnostic.set(None);
                 }
@@ -366,7 +370,7 @@ impl Overlay {
                 DEFAULT_CHARSET,
                 OUT_DEFAULT_PRECIS,
                 CLIP_DEFAULT_PRECIS,
-                NONANTIALIASED_QUALITY,
+                DEFAULT_QUALITY,
                 0,
                 PCWSTR(name.as_ptr()),
             );

@@ -1010,7 +1010,7 @@ impl Shell {
                 let _ = SetWindowPos(c.hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
                 let _ = ShowWindow(c.hwnd, if visible { SW_SHOW } else { SW_HIDE });
             }
-            SetScrollRange(self.window, SB_VERT, 0, (max - height).max(0), false);
+            let _ = SetScrollRange(self.window, SB_VERT, 0, (max - height).max(0), false);
             SetScrollPos(self.window, SB_VERT, self.scroll, true);
         }
     }

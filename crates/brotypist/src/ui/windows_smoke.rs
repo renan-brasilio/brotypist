@@ -1715,7 +1715,7 @@ fn modal<T>(
                 request.emergency = true;
             }
             unsafe {
-                EnumThreadWindows(
+                let _ = EnumThreadWindows(
                     thread_id,
                     Some(dialog),
                     LPARAM((&mut request as *mut DialogRequest) as isize),
@@ -1816,7 +1816,7 @@ fn capture(hwnd: HWND, path: &Path, text_rows: &[HWND]) -> Result<()> {
         let bitmap = match CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
             Ok(bitmap) => bitmap,
             Err(error) => {
-                DeleteDC(dc);
+                let _ = DeleteDC(dc);
                 return Err(error.into());
             }
         };
