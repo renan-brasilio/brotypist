@@ -332,6 +332,45 @@ Actual WhatsApp evidence is **nonmutating metadata only**, not native mutation.
 No physical typing/clicks, undo, full host matrix or platform release acceptance
 is inferred. Existing 178/192 model quality, 14 no-offers and all 15 holds remain.
 
+### Writing-review overlays & multilingual grammar follow-up (2026-12-10)
+
+- **Loopback Ollama & OpenAI-compatible grammar/review support** (`03a5f3f`, CI run
+  `48503601113` — 3/3 green on `macos-arm64`, `linux-x86_64`, `windows-x86_64`):
+  added structured chat-endpoint support (`/api/chat` with JSON Schema `format`
+  and `keep_alive`; `/v1/chat/completions` with strict `response_format`
+  `json_schema`), `#[serde(deny_unknown_fields)]` response normalization, and
+  fail-closed truncation/EOF/refusal guards covered by loopback mock-server
+  tests. Live verification against local Ollama/OpenAI servers remains separate.
+- **Owned Windows & Linux writing-review desktop smoke** (`34b209d`, CI run
+  `48506532711` — 3/3 green on `macos-arm64`, `linux-x86_64`, `windows-x86_64`):
+  - Windows (`ui/windows_smoke.rs::writing_review_fixture`, 26/26 checks passed):
+    verified owned Win32 red grammar vs green style underline strips via
+    `PrintWindow`, non-activating popup open and visually inspected
+    `writing-review-popup.png`, stale `WM_COMMAND` refusal across offer
+    replacement (`id: 8 → 9`), geometry-refresh popup preservation,
+    `ApplyWritingReview` / `DismissWritingReview` emission, and post-`clear()`
+    refusal without stealing foreground focus.
+  - Linux (`ui/linux_smoke.rs::writing_review_fixture` under composited X11 via
+    `openbox` + `xcompmgr`, 100/100 assertions passed): verified both
+    `choice_subsequence` and `writing_review` on composited X11 (real X11
+    drawable red/green strip pixel readback, zero server keyboard focus via
+    `keyboard_focus_within`, visually inspected opaque GTK
+    `writing-review-popup.png`, stale-button refusal across `id: 8 → 9`,
+    Apply/Dismiss emission, and `clear()`). Wayland and uncomposited X11 surface
+    refusal is covered by `linux_overlay::tests::writing_review_surfaces_refuse_wayland_and_uncomposited_x11`.
+  - Scope limit: owned Win32/GTK3 overlay fixtures do not establish physical
+    keyboard/mouse input, external-host atomic text replacement, or Wayland
+    compositor acceptance.
+- **Fixed 9-language grammar corpus** (`examples/grammar_quality.json`,
+  `examples/benchmark_grammar.rs`): initial Apple Silicon run on
+  `gemma-4-E2B-it-Q4_0.gguf` recorded `36/36` valid JSON responses, `18/20`
+  error cases corrected (`0` false negatives, `2` wrong/over-edits), and
+  `14/16` clean controls abstained (`2` false positives), with timings reported
+  separately (`cold_prepare = 6,383 ms`, `warm_median = 384 ms`, `warm_p95 = 462 ms`).
+  Documented model limitations (UK dialect drift, quote-comma false positive,
+  Chinese classifier noun drift, mixed-language translation) remain open alongside
+  other GGUF presets.
+
 
 | ID | Current source symbols / regression seams | Current disposition, own evidence and remaining gate |
 |---|---|---|
