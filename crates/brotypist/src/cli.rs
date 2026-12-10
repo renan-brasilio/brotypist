@@ -46,7 +46,7 @@ struct Cli {
 enum Commands {
     Doctor,
     Complete,
-    /// Check or correct text on stdin with a compatible local GGUF model.
+    /// Check or correct text on stdin with the configured local model.
     Grammar {
         #[arg(value_enum)]
         action: GrammarAction,
@@ -396,10 +396,6 @@ fn complete(config: Config) -> Result<i32> {
 }
 
 fn grammar(config: Config, action: GrammarAction) -> Result<i32> {
-    ensure!(
-        config.backend == "gguf",
-        "Grammar checking currently requires a compatible local GGUF model."
-    );
     // UTF-8 needs at most four bytes per Unicode scalar. Read one extra
     // byte to distinguish oversized input from a complete passage.
     let max_bytes = grammar::MAX_INPUT_CHARS * 4;

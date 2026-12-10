@@ -56,7 +56,6 @@ impl Engine {
     fn writing_review_allowed(&self, snapshot: &Snapshot) -> bool {
         cfg!(target_os = "macos")
             && self.config.writing_review
-            && self.config.backend == "gguf"
             && self.native_ready
             && self.active()
             && self.secure_input() == Some(false)
@@ -109,9 +108,6 @@ impl Engine {
         };
         let options = grammar::review_options(text);
         let config = self.effective_config(MODE);
-        if config.backend != "gguf" {
-            return;
-        }
         if let Ok(id) = self.worker.submit(&config, "", "", &options) {
             self.writing_review.attempted = Some((snapshot.key(), snapshot.authority(), revision));
             self.request = Some(Request {

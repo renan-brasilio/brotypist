@@ -5769,6 +5769,53 @@ fn writing_review_dismiss_removes_mark_without_retriggering() {
     h.engine.tick();
     assert_eq!(h.worker.borrow().submitted.len(), 1);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn writing_review_schedules_for_loopback_ollama_and_openai_backends() {
+    for backend in ["ollama", "openai"] {
+        let mut h = harness(
+            Config {
+                backend: backend.into(),
+                endpoint: "http://127.0.0.1:11434".into(),
+                model: "gemma4:e2b".into(),
+                writing_review: true,
+                min_chars: 1000,
+                ..Config::default()
+            },
+            None,
+        );
+        h.type_text("The dogs barks loudly.", 0);
+        h.elapse(900);
+        h.engine.tick();
+        assert_eq!(
+            h.worker.borrow().submitted.len(),
+            1,
+            "{backend} should submit writing review"
+        );
+        {
+            let worker = h.worker.borrow();
+            let (submitted_config, prefix, suffix, options) = &worker.submitted[0];
+            assert_eq!(submitted_config.backend, backend);
+            assert!(
+                options.grammar_check
+                    && options.writing_review
+                    && prefix.is_empty()
+                    && suffix.is_empty()
+            );
+        }
+        h.response("ready", "", false);
+        h.response("result", r#"[["grammar","barks","bark"]]"#, true);
+        let publication = h
+            .engine
+            .drain_events()
+            .into_iter()
+            .find(|e| e["type"] == "writing_review")
+            .unwrap();
+        assert_eq!(publication["marks"][0]["edit"]["original"], "barks");
+        assert_eq!(publication["marks"][0]["edit"]["replacement"], "bark");
+    }
+}
 #[test]
 fn anchored_alternatives_reacknowledge_retained_completion_before_acceptance() {
     for abstain in [false, true] {

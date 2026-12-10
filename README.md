@@ -209,7 +209,8 @@ run them. Windows automatic updates remain held; install alpha updates manually.
 Enable **Grammar & wording suggestions** in **Settings → General → Writing & Language**
 (macOS) or **Settings → Languages** (Windows and Linux). After a typing pause,
 BroTypist checks the current line in supported editable fields with your local
-GGUF model (no clipboard, screen, or history context is sent). Red underlines
+GGUF model or loopback Ollama / OpenAI-compatible server (no clipboard, screen,
+or history context is sent). Red underlines
 mark potential grammar errors; green underlines mark optional wording
 improvements. Click an underline to open a non-activating review popup beside
 it, then choose **Apply** or **Dismiss**. Turn the setting off to stop checking
@@ -229,9 +230,9 @@ and clear the underlines.
 
 ### Grammar checking from the CLI
 
-With a compatible local GGUF model selected, pass a UTF-8 passage of up to
-500 Unicode characters to the CLI. You can also select a model for one run
-with `--model-path`.
+With a local GGUF model or a configured loopback Ollama / OpenAI-compatible
+server, pass a UTF-8 passage of up to 500 Unicode characters to the CLI. You
+can also select a GGUF model for one run with `--model-path`.
 
 ```sh
 printf 'Ela chegaram ontem.\n' | BroTypist-cli grammar check

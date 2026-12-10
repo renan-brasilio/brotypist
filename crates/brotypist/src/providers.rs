@@ -312,6 +312,7 @@ struct OutputStream<'a> {
     utility: bool,
     grammar_check: bool,
     writing_review: bool,
+    server_grammar: bool,
     frontier: PublicationFrontier,
 }
 impl<'a> OutputStream<'a> {
@@ -334,6 +335,7 @@ impl<'a> OutputStream<'a> {
             utility: !options.utility.is_empty(),
             grammar_check: options.grammar_check,
             writing_review: options.writing_review,
+            server_grammar: options.grammar_check && config.backend != "gguf",
             frontier: PublicationFrontier::Words,
         }
     }
@@ -353,6 +355,10 @@ impl<'a> OutputStream<'a> {
             ensure!(
                 self.raw_chars <= crate::grammar::MAX_RESPONSE_CHARS,
                 "Grammar response exceeds the response limit."
+            );
+            ensure!(
+                reason != Some(FinishReason::Length),
+                "Grammar response was truncated before completion."
             );
             return Ok(reason.is_none());
         }
@@ -422,8 +428,14 @@ impl<'a> OutputStream<'a> {
             return Ok(());
         }
         if self.grammar_check {
-            crate::grammar::has_proposal(&self.raw, self.writing_review)?;
-            emit(&self.raw)?;
+            if self.server_grammar {
+                let canonical =
+                    crate::grammar::normalize_server_response(&self.raw, self.writing_review)?;
+                emit(&canonical)?;
+            } else {
+                crate::grammar::has_proposal(&self.raw, self.writing_review)?;
+                emit(&self.raw)?;
+            }
         } else if !self.utility {
             emit(&clean_completion(
                 &self.raw,
@@ -1566,6 +1578,110 @@ fn parse_server_piece(
     };
     Ok(Some((text.into(), reason, done)))
 }
+fn parse_server_chat_piece(
+    line: &[u8],
+    ollama: bool,
+) -> Result<Option<(String, Option<FinishReason>, bool)>> {
+    let line = std::str::from_utf8(line)
+        .context("The local server did not return a valid chat completion.")?
+        .trim_matches(is_space);
+    let content = if ollama {
+        if line.is_empty() {
+            return Ok(None);
+        }
+        line
+    } else {
+        let Some(content) = line.strip_prefix("data:") else {
+            return Ok(None);
+        };
+        let content = content.trim_matches(is_space);
+        if content == "[DONE]" {
+            return Ok(Some((String::new(), Some(FinishReason::Stop), true)));
+        }
+        content
+    };
+    let event: Value = serde_json::from_str(content)
+        .map_err(|_| anyhow::anyhow!("The local server did not return a valid chat completion."))?;
+    ensure!(
+        event.is_object(),
+        "The local server did not return a valid chat completion."
+    );
+    if let Some(error) = event.get("error") {
+        bail!("Local model server error: {}", server_message(error));
+    }
+    if ollama {
+        let done = match event.get("done") {
+            None => false,
+            Some(Value::Bool(value)) => *value,
+            _ => bail!("The local server did not return a valid chat completion."),
+        };
+        let text = match event.get("message") {
+            None | Some(Value::Null) => "",
+            Some(Value::Object(message)) => match message.get("content") {
+                None | Some(Value::Null) => "",
+                Some(Value::String(value)) => value.as_str(),
+                _ => bail!("The local server did not return a valid chat completion."),
+            },
+            _ => bail!("The local server did not return a valid chat completion."),
+        };
+        let reason = if done {
+            match event.get("done_reason") {
+                None | Some(Value::Null) => Some(FinishReason::Stop),
+                Some(Value::String(value)) if value == "length" => Some(FinishReason::Length),
+                Some(Value::String(value)) if value.is_empty() || value == "stop" => {
+                    Some(FinishReason::Stop)
+                }
+                Some(Value::String(_)) => {
+                    bail!("The local model server stopped grammar generation unexpectedly.")
+                }
+                _ => bail!("The local server did not return a valid chat completion."),
+            }
+        } else {
+            None
+        };
+        Ok(Some((text.into(), reason, done)))
+    } else {
+        let choices = event
+            .get("choices")
+            .and_then(Value::as_array)
+            .context("The local server did not return a valid chat completion.")?;
+        if choices.is_empty() {
+            return Ok(None);
+        }
+        let choice = choices[0]
+            .as_object()
+            .context("The local server did not return a valid chat completion.")?;
+        let text = match choice.get("delta") {
+            None | Some(Value::Null) => "",
+            Some(Value::Object(delta)) => {
+                if delta
+                    .get("refusal")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    bail!("The local model server refused the grammar request.");
+                }
+                match delta.get("content") {
+                    None | Some(Value::Null) => "",
+                    Some(Value::String(value)) => value.as_str(),
+                    _ => bail!("The local server did not return a valid chat completion."),
+                }
+            }
+            _ => bail!("The local server did not return a valid chat completion."),
+        };
+        let reason = match choice.get("finish_reason") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(value)) if value == "stop" => Some(FinishReason::Stop),
+            Some(Value::String(value)) if value == "length" => Some(FinishReason::Length),
+            Some(Value::String(value)) if value == "content_filter" => {
+                bail!("The local model server refused the grammar request.")
+            }
+            _ => bail!("The local server did not return a valid chat completion."),
+        };
+        let done = reason.is_some();
+        Ok(Some((text.into(), reason, done)))
+    }
+}
 pub struct ServerProvider {
     config: Config,
     endpoint: String,
@@ -1664,10 +1780,48 @@ impl ServerProvider {
         options: &GenerationOptions,
         diverse: bool,
     ) -> Result<(String, Value)> {
-        ensure!(
-            !options.grammar_check,
-            "Grammar checking currently requires a compatible local GGUF model."
-        );
+        if options.grammar_check {
+            let messages = json!([
+                {"role": "system", "content": crate::grammar::server_system_prompt(options.writing_review)},
+                {"role": "user", "content": options.utility},
+            ]);
+            let max_tokens = options.token_budget(&self.config);
+            let schema = crate::grammar::server_response_schema(options.writing_review);
+            if self.config.backend == "ollama" {
+                return Ok((
+                    "/api/chat".into(),
+                    json!({
+                        "model": self.config.model,
+                        "messages": messages,
+                        "stream": true,
+                        "keep_alive": self.ollama_keep_alive(),
+                        "format": schema,
+                        "options": {
+                            "num_predict": max_tokens,
+                            "temperature": 0.0,
+                        }
+                    }),
+                ));
+            }
+            return Ok((
+                format!("{}/chat/completions", self.v1()),
+                json!({
+                    "model": self.config.model,
+                    "messages": messages,
+                    "max_tokens": max_tokens,
+                    "temperature": 0.0,
+                    "stream": true,
+                    "response_format": {
+                        "type": "json_schema",
+                        "json_schema": {
+                            "name": if options.writing_review { "writing_review" } else { "grammar_check" },
+                            "strict": true,
+                            "schema": schema,
+                        }
+                    }
+                }),
+            ));
+        }
         let prompt = server_prompt(
             &self.config,
             last_scalars(prefix, self.config.context_chars as usize),
@@ -1712,15 +1866,30 @@ impl ServerProvider {
         let response = self.open(&self.client, &path, Some(&payload))?;
         let mut lines = BoundedLines::new(response);
         let mut output = OutputStream::new(prefix, suffix, &self.config, options);
+        let mut completed = false;
         while !cancel.load(Ordering::Acquire) {
             let Some(line) = lines.next()? else {
                 break;
             };
-            if let Some((text, reason, done)) =
+            let piece = if options.grammar_check {
+                parse_server_chat_piece(&line, self.config.backend == "ollama")?
+            } else {
                 parse_server_piece(&line, self.config.backend == "ollama")?
-                && (!output.push(&text, reason, cancel, emit)? || done) {
+            };
+            if let Some((text, reason, done)) = piece {
+                if done || reason.is_some() {
+                    completed = true;
+                }
+                if !output.push(&text, reason, cancel, emit)? || done {
                     break;
                 }
+            }
+        }
+        if options.grammar_check && !cancel.load(Ordering::Acquire) {
+            ensure!(
+                completed,
+                "The local model server closed the grammar stream before completion."
+            );
         }
         output.finish(cancel, emit)
     }
@@ -4515,5 +4684,295 @@ mod tests {
                 .to_string()
                 .contains("bad server")
         );
+    }
+
+    #[test]
+    fn server_chat_grammar_and_writing_review_contracts() {
+        // Ollama /api/chat grammar check (chunked across multiple NDJSON frames)
+        let ollama_grammar_wire = concat!(
+            "{\"message\":{\"role\":\"assistant\",\"content\":\"{\\\"corrections\\\":[\\\"\"},\"done\":false}\n",
+            "{\"message\":{\"role\":\"assistant\",\"content\":\"Ela chegou.\\\"]}\"},\"done\":true,\"done_reason\":\"stop\"}\n"
+        );
+        let (endpoint, server) = serve(ollama_grammar_wire.as_bytes().to_vec(), "200 OK");
+        let mut provider = ServerProvider::new(Config {
+            backend: "ollama".into(),
+            endpoint,
+            model: "gemma4:e2b".into(),
+            idle_release_seconds: 120,
+            ..Config::default()
+        })
+        .unwrap();
+        let options = crate::grammar::options("Ela chegaram.").unwrap();
+        let mut shown = Vec::new();
+        provider
+            .stream("", "", &options, &AtomicBool::new(false), &mut |s| {
+                shown.push(s.to_owned());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(shown, [r#"["Ela chegou."]"#]);
+        assert_eq!(
+            crate::grammar::correction("Ela chegaram.", &shown[0])
+                .unwrap()
+                .as_deref(),
+            Some("Ela chegou.")
+        );
+        let (request, payload) = server.join().unwrap();
+        assert!(request.starts_with("POST /api/chat "));
+        assert_eq!(payload["model"], "gemma4:e2b");
+        assert_eq!(payload["stream"], true);
+        assert_eq!(payload["keep_alive"], "120s");
+        assert_eq!(payload["format"]["type"], "object");
+        assert_eq!(
+            payload["options"]["num_predict"],
+            crate::grammar::GENERATION_TOKENS
+        );
+        assert_eq!(payload["options"]["temperature"], 0.0);
+        assert_eq!(payload["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(payload["messages"][0]["role"], "system");
+        assert_eq!(payload["messages"][1]["role"], "user");
+
+        // OpenAI /v1/chat/completions writing review (role-only delta + content chunks + empty usage chunk + [DONE])
+        let openai_review_wire = concat!(
+            ": keep-alive\n\n",
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"edits\\\":[{\\\"kind\\\":\\\"grammar\\\",\\\"original\\\":\\\"barks\\\",\\\"replacement\\\":\\\"bark\\\"},\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"kind\\\":\\\"style\\\",\\\"original\\\":\\\"at this point in time\\\",\\\"replacement\\\":\\\"now\\\"}]}\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (endpoint, server) = serve(openai_review_wire.as_bytes().to_vec(), "200 OK");
+        let mut provider = ServerProvider::new(Config {
+            backend: "openai".into(),
+            endpoint: format!("{endpoint}/v1"),
+            model: "local-gemma".into(),
+            ..Config::default()
+        })
+        .unwrap();
+        let review_options = crate::grammar::review_options("The dogs barks at this point in time.");
+        shown.clear();
+        provider
+            .stream("", "", &review_options, &AtomicBool::new(false), &mut |s| {
+                shown.push(s.to_owned());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            shown,
+            [r#"[["grammar","barks","bark"],["style","at this point in time","now"]]"#]
+        );
+        let edits = crate::grammar::review_edits(
+            "The dogs barks at this point in time.",
+            0,
+            &shown[0],
+        )
+        .unwrap();
+        assert_eq!(edits.len(), 2);
+        let (request, payload) = server.join().unwrap();
+        assert!(request.starts_with("POST /v1/chat/completions "));
+        assert_eq!(payload["model"], "local-gemma");
+        assert_eq!(payload["max_tokens"], crate::grammar::GENERATION_TOKENS);
+        assert_eq!(payload["temperature"], 0.0);
+        assert_eq!(payload["stream"], true);
+        assert_eq!(payload["response_format"]["type"], "json_schema");
+        assert_eq!(
+            payload["response_format"]["json_schema"]["name"],
+            "writing_review"
+        );
+        assert_eq!(payload["response_format"]["json_schema"]["strict"], true);
+        assert_eq!(
+            payload["response_format"]["json_schema"]["schema"]["type"],
+            "object"
+        );
+
+        // Abstention returns empty canonical array cleanly on both backends.
+        for (backend, wire) in [
+            (
+                "ollama",
+                b"{\"message\":{\"content\":\"{\\\"corrections\\\":[]}\"},\"done\":true,\"done_reason\":\"stop\"}\n".as_slice(),
+            ),
+            (
+                "openai",
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"[]\"},\"finish_reason\":null}]}\n\ndata: [DONE]\n\n".as_slice(),
+            ),
+        ] {
+            let (endpoint, server) = serve(wire.to_vec(), "200 OK");
+            let mut provider = ServerProvider::new(Config {
+                backend: backend.into(),
+                endpoint,
+                ..Config::default()
+            })
+            .unwrap();
+            shown.clear();
+            provider
+                .stream("", "", &options, &AtomicBool::new(false), &mut |s| {
+                    shown.push(s.to_owned());
+                    Ok(())
+                })
+                .unwrap();
+            server.join().unwrap();
+            assert_eq!(shown, ["[]"]);
+        }
+    }
+
+    #[test]
+    fn server_chat_grammar_rejects_truncation_interruption_and_structured_output_failures() {
+        let grammar_opts = crate::grammar::options("Ela chegaram.").unwrap();
+        let review_opts = crate::grammar::review_options("The dogs barks.");
+
+        let cases: &[(&str, bool, &[u8], &str)] = &[
+            // Token-limit truncation (even when partial JSON looks valid)
+            (
+                "ollama",
+                false,
+                br#"{"message":{"content":"{\"corrections\":[\"Ela chegou.\"]}"},"done":true,"done_reason":"length"}
+"#,
+                "truncated",
+            ),
+            (
+                "openai",
+                true,
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"edits\\\":[]}\"},\"finish_reason\":\"length\"}]}\n\n",
+                "truncated",
+            ),
+            // Interrupted stream (EOF before done:true or [DONE]/finish_reason)
+            (
+                "ollama",
+                false,
+                br#"{"message":{"content":"{\"corrections\":[\"Ela chegou.\"]}"},"done":false}
+"#,
+                "closed the grammar stream",
+            ),
+            (
+                "openai",
+                false,
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"corrections\\\":[]}\"},\"finish_reason\":null}]}\n\n",
+                "closed the grammar stream",
+            ),
+            // Structured-output failures: prose, markdown fences, malformed JSON, extra fields
+            (
+                "ollama",
+                false,
+                br#"{"message":{"content":"Here is the fix: [\"Ela chegou.\"]"},"done":true,"done_reason":"stop"}
+"#,
+                "Invalid grammar response",
+            ),
+            (
+                "openai",
+                true,
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"```json\\n{\\\"edits\\\":[]}\\n```\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "Invalid writing review",
+            ),
+            (
+                "ollama",
+                true,
+                br#"{"message":{"content":"{\"edits\":[],\"extra\":true}"},"done":true,"done_reason":"stop"}
+"#,
+                "Invalid writing review",
+            ),
+            (
+                "openai",
+                false,
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"corrections\\\":[\\\"incomplete\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "Invalid grammar response",
+            ),
+            // Refusal and content_filter
+            (
+                "openai",
+                false,
+                b"data: {\"choices\":[{\"delta\":{\"refusal\":\"Cannot assist\"},\"finish_reason\":null}]}\n\n",
+                "refused the grammar request",
+            ),
+            (
+                "openai",
+                true,
+                b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n",
+                "refused the grammar request",
+            ),
+            // In-stream server error
+            (
+                "ollama",
+                false,
+                br#"{"error":"model crashed"}
+"#,
+                "model crashed",
+            ),
+            // Unexpected non-stop Ollama done_reason
+            (
+                "ollama",
+                false,
+                br#"{"message":{"content":"{\"corrections\":[]}"},"done":true,"done_reason":"unload"}
+"#,
+                "stopped grammar generation unexpectedly",
+            ),
+        ];
+
+        for (index, (backend, is_review, wire, expected_err)) in cases.iter().enumerate() {
+            let (endpoint, server) = serve(wire.to_vec(), "200 OK");
+            let mut provider = ServerProvider::new(Config {
+                backend: (*backend).into(),
+                endpoint,
+                ..Config::default()
+            })
+            .unwrap();
+            let opts = if *is_review {
+                &review_opts
+            } else {
+                &grammar_opts
+            };
+            let mut emitted = Vec::new();
+            let error = provider
+                .stream("", "", opts, &AtomicBool::new(false), &mut |s| {
+                    emitted.push(s.to_owned());
+                    Ok(())
+                })
+                .expect_err(&format!("case {index} ({backend}) must fail closed"));
+            server.join().unwrap();
+            assert!(
+                emitted.is_empty(),
+                "case {index} ({backend}) emitted output on failure: {emitted:?}"
+            );
+            assert!(
+                error.to_string().contains(expected_err),
+                "case {index} ({backend}) expected {expected_err:?}, got: {error}"
+            );
+        }
+
+        // Cancelled stream returns Ok with zero output (no false error).
+        let (endpoint, server) = serve_parts(
+            vec![
+                (
+                    Duration::ZERO,
+                    br#"{"message":{"content":"{\"corrections\":[\""},"done":false}
+"#
+                    .to_vec(),
+                ),
+                (
+                    Duration::from_millis(80),
+                    br#"{"message":{"content":"Ela chegou.\"]}"},"done":true,"done_reason":"stop"}
+"#
+                    .to_vec(),
+                ),
+            ],
+            "200 OK",
+            Duration::ZERO,
+        );
+        let mut provider = ServerProvider::new(Config {
+            backend: "ollama".into(),
+            endpoint,
+            ..Config::default()
+        })
+        .unwrap();
+        let cancel = AtomicBool::new(true);
+        let mut emitted = Vec::new();
+        provider
+            .stream("", "", &grammar_opts, &cancel, &mut |s| {
+                emitted.push(s.to_owned());
+                Ok(())
+            })
+            .unwrap();
+        assert!(emitted.is_empty());
+        drop(server);
     }
 }

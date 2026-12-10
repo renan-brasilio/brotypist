@@ -30,6 +30,8 @@
 - Measure each supported GGUF model with the same corpus before claiming coverage. If quality is uncertain for a passage, the intended behavior is to abstain. Document measured languages and model limitations. A language-independent interface does not guarantee grammar accuracy for every language.
 - Add loopback Ollama and OpenAI-compatible support after testing their chat endpoints and native model templates. Keep the schema and no-edit-on-error behavior for interrupted or invalid responses. Add mock server cases for truncation and structured-output failures, then verify with real local models.
 
+**Phase 3 server backend status** — Added loopback Ollama (`/api/chat` with `format` JSON Schema and `keep_alive`) and OpenAI-compatible (`/v1/chat/completions` with strict `response_format` `json_schema`) support for both CLI grammar checking and desktop writing review (`providers.rs`, `grammar.rs`, `cli.rs`, `runtime/writing_review.rs`). Responses are buffered until explicit terminal completion, normalized to the canonical array contract with `#[serde(deny_unknown_fields)]`, and fail closed on truncation (`length`), unexpected EOF, refusals, `content_filter`, malformed JSON, or schema mismatches. Mock loopback server tests cover all paths; live verification against local Ollama/OpenAI-compatible model servers and the fixed 9-language corpus benchmark remain open.
+
 ## 4. Extend desktop support and document the feature
 
 - Wire the preview and verified replace into Windows and Linux when the target can revalidate and replace the exact range. Keep CLI checking available where desktop replacement is unavailable. Use owned app fixtures before broadening compatibility claims, including separate X11 and Wayland evidence.
