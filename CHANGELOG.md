@@ -5,6 +5,13 @@ was redacted with maintainer approval; unchanged native downloads retain their
 original signed provenance, not the source identity of rewritten tags. Legacy
 Python-era downloads were withdrawn; their release pages remain historical records.
 
+## 0.6.6 — Local server backends, overlay fixes, and grammar prompt refinement
+
+- **Loopback Ollama and OpenAI-compatible servers:** Grammar checking and writing review can now use a local Ollama (`/api/chat`) or OpenAI-compatible (`/v1/chat/completions`) server with strict JSON Schema output. Responses fail closed on truncation, early end of stream, refusals, content filtering and schema mismatches.
+- **Windows and Linux writing-review overlays:** Windows handles `WM_PRINTCLIENT`, ignores clicks on hidden or replaced suggestions and repaints immediately. Linux ignores Apply/Dismiss from superseded suggestions, reopens on the first click after Apply/Dismiss, and renders popup labels on an opaque background. Both are now covered by desktop smoke tests in CI.
+- **Grammar prompt refinement:** Valid regional spelling (UK/US, pt-BR/pt-PT), punctuation style and mixed-language clauses are preserved. On the new 36-case, 9-language benchmark, Gemma 4 E2B went from 32/36 to 34/36 with no false positives on clean text.
+- **Benchmark tooling:** Added `examples/grammar_quality.json` and `examples/benchmark_grammar.rs` (GGUF, Ollama and OpenAI-compatible backends).
+
 ## 0.6.5 — Local grammar checking, multilingual writing review, and reliability fixes
 
 - **Local grammar checking (`BroTypist-cli grammar check` / `grammar fix`):** Bounded 500-scalar UTF-8 grammar checking via the selected local GGUF model with no background context or personalization, preserving outer whitespace and line breaks and failing closed on malformed or oversized input.
