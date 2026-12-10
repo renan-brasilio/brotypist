@@ -5,6 +5,14 @@ was redacted with maintainer approval; unchanged native downloads retain their
 original signed provenance, not the source identity of rewritten tags. Legacy
 Python-era downloads were withdrawn; their release pages remain historical records.
 
+## 0.6.5 — Local grammar checking, multilingual writing review, and reliability fixes
+
+- **Local grammar checking (`BroTypist-cli grammar check` / `grammar fix`):** Bounded 500-scalar UTF-8 grammar checking via the selected local GGUF model with no background context or personalization, preserving outer whitespace and line breaks and failing closed on malformed or oversized input.
+- **Opt-in multilingual writing review:** Added **Grammar & wording suggestions** (`writing_review`, off by default) across macOS (**Settings → General → Writing & Language**), Windows (**Settings → Languages**, non-activating Win32 underline strips and Apply/Dismiss popup), and Linux X11 (**Settings → Languages**, non-activating GTK3 review overlay; Wayland remains popup-free and baseline AT-SPI fields stay fail-closed).
+- **Inference, worker, and FFI hardening:** Process-global `llama.cpp` backend initialization and abort hook, grammar dead-end candidate guarding in `bt_llama_sample`, lock-free stdout writes and non-blocking stdin cancellation in `worker.rs`, child process reaping and accurate failed-request attribution in `process_client.rs`, Ollama `keep_alive` mapped from `idle_release_seconds`, and shared mid-text/end-of-line `completion_grammar`.
+- **Models, storage, and updater hardening:** 10% OS/BIOS/iGPU RAM-reservation tolerance for preset eligibility, verified catalogue checksums, 30 s HTTP header timeout and throttled download progress, `zeroize` + `O_NOFOLLOW` / `0o600` + SQLite memory temp-store + KDE Plasma 6 (`kwalletd6`) support in `storage.rs`, and stripped updater dependencies with signed macOS helper verification and private `HEALTH_NONCE` handoff.
+- **Platform UI fixes & maintenance:** Cached macOS `NSSpellChecker` with bounded main-queue marshalling, flushed dirty same-thread siblings before `UpdateWindow` on Windows `WS_EX_TRANSPARENT` inline overlays, Windows WndProc `catch_unwind` + HiDPI chooser scaling, Linux X11/Wayland/tray reliability fixes, runtime module decomposition, pinned GitHub Actions SHAs, and zero Clippy warnings across workspace and `native-smoke`.
+
 ## 0.6.4 — Menu bar tooltip fix
 
 - On macOS, stop the "BroTypist, Active" menu bar tooltip from reappearing next to the pointer anywhere on screen. The status icon no longer carries a tooltip (VoiceOver keeps its label) and is only redrawn when its state changes, instead of on every 100 ms refresh.
