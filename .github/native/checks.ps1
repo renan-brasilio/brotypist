@@ -33,6 +33,33 @@ function Invoke-DesktopEnvironment {
         Invoke-Logged $Name 'dbus-run-session' (@('--', 'xvfb-run', '-a', '-s', '-screen 0 1440x1000x24', $Executable) + $Arguments)
     } else { Invoke-Logged $Name $Executable $Arguments }
 }
+function Invoke-CompositedDesktopEnvironment {
+    param([string] $Name, [string] $Executable, [string[]] $Arguments)
+    if ($IsLinux) {
+        $script = @'
+set -euo pipefail
+openbox >/dev/null 2>&1 &
+wm_pid=$!
+cm_pid=''
+cleanup() {
+    kill ${cm_pid:+"$cm_pid"} "$wm_pid" 2>/dev/null || true
+    wait ${cm_pid:+"$cm_pid"} "$wm_pid" 2>/dev/null || true
+}
+trap cleanup EXIT
+for _ in $(seq 1 50); do
+    if xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id # 0x'; then
+        break
+    fi
+    sleep 0.1
+done
+xcompmgr >/dev/null 2>&1 &
+cm_pid=$!
+sleep 0.3
+"$@"
+'@
+        Invoke-Logged $Name 'dbus-run-session' (@('--', 'xvfb-run', '-a', '-s', '-screen 0 1440x1000x24 +extension COMPOSITE +extension DAMAGE +extension RENDER', 'bash', '-c', $script, '--', $Executable) + $Arguments)
+    } else { Invoke-Logged $Name $Executable $Arguments }
+}
 function Save-NativeManifest {
     param([string] $Log, [string] $Kind)
     $outDirectories = @(@(foreach ($line in Get-Content -LiteralPath (Join-Path $env:NATIVE_REPORTS $Log)) {
@@ -168,7 +195,7 @@ switch ($Phase) {
             Invoke-Logged 'ui-profile-create.log' '/usr/bin/install' @('-d', '-m', '700', $env:INKLOW_HOME)
         }
         $env:CI = 'true'
-        Invoke-DesktopEnvironment 'native-desktop-smoke.log' 'cargo' (@('run', '--locked', '--release', '-p', 'brotypist') + $targetArguments + @('--features', 'native-smoke', '--example', 'native_desktop_smoke', '--', (Join-Path $env:NATIVE_REPORTS 'desktop')))
+        Invoke-CompositedDesktopEnvironment 'native-desktop-smoke.log' 'cargo' (@('run', '--locked', '--release', '-p', 'brotypist') + $targetArguments + @('--features', 'native-smoke', '--example', 'native_desktop_smoke', '--', (Join-Path $env:NATIVE_REPORTS 'desktop')))
     }
     portable {
         # Canonical assembly owns DLL selection, relocatable loader paths,

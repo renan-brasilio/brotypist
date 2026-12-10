@@ -1113,6 +1113,9 @@ struct ReviewSurfaces {
     strips: [ReviewStrip; REVIEW_MARKS],
     popup: gtk::Window,
     popup_content: RefCell<Option<gtk::Box>>,
+    active_id: Rc<std::cell::Cell<u64>>,
+    #[cfg(feature = "native-smoke")]
+    popup_buttons: RefCell<Option<(gtk::Button, gtk::Button)>>,
 }
 
 impl ReviewSurfaces {
@@ -1147,10 +1150,17 @@ impl ReviewSurfaces {
             });
             (window, area, frame)
         });
+        let review_popup = popup(false);
+        // The popup card uses standard GTK labels and buttons rather than a
+        // custom draw handler, so let GTK paint the opaque theme background.
+        review_popup.set_app_paintable(false);
         Self {
             strips,
-            popup: popup(false),
+            popup: review_popup,
             popup_content: RefCell::new(None),
+            active_id: Rc::new(std::cell::Cell::new(0)),
+            #[cfg(feature = "native-smoke")]
+            popup_buttons: RefCell::new(None),
         }
     }
 
@@ -1191,6 +1201,10 @@ impl ReviewSurfaces {
     }
 
     fn close_popup(&self) {
+        #[cfg(feature = "native-smoke")]
+        {
+            *self.popup_buttons.borrow_mut() = None;
+        }
         if let Some(content) = self.popup_content.borrow_mut().take() {
             self.popup.remove(&content);
         }
@@ -1232,22 +1246,31 @@ impl ReviewSurfaces {
         let replacement = review_text(&edit.replacement);
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         actions.set_halign(gtk::Align::End);
-        let dismiss = button(
-            "Dismiss",
-            sender,
-            UiAction::Command(Command::DismissWritingReview { id, index }),
-        );
+        let dismiss = gtk::Button::with_label("Dismiss");
         dismiss.set_can_focus(false);
-        let apply = button(
-            "Apply",
-            sender,
-            UiAction::Command(Command::ApplyWritingReview { id, index }),
-        );
+        let tx = sender.clone();
+        let popup = self.popup.clone();
+        let current = self.active_id.clone();
+        dismiss.connect_clicked(move |_| {
+            if current.get() == id {
+                let _ = tx.send(UiAction::Command(Command::DismissWritingReview {
+                    id,
+                    index,
+                }));
+                popup.hide();
+            }
+        });
+        let apply = gtk::Button::with_label("Apply");
         apply.set_can_focus(false);
+        let tx = sender.clone();
         let popup = self.popup.clone();
-        dismiss.connect_clicked(move |_| popup.hide());
-        let popup = self.popup.clone();
-        apply.connect_clicked(move |_| popup.hide());
+        let current = self.active_id.clone();
+        apply.connect_clicked(move |_| {
+            if current.get() == id {
+                let _ = tx.send(UiAction::Command(Command::ApplyWritingReview { id, index }));
+                popup.hide();
+            }
+        });
         actions.pack_start(&dismiss, false, false, 0);
         actions.pack_start(&apply, false, false, 0);
         content.pack_start(&header, false, false, 0);
@@ -1256,12 +1279,25 @@ impl ReviewSurfaces {
         content.pack_start(&actions, false, false, 0);
         self.popup.add(&content);
         *self.popup_content.borrow_mut() = Some(content);
+        #[cfg(feature = "native-smoke")]
+        {
+            *self.popup_buttons.borrow_mut() = Some((apply, dismiss));
+        }
         self.popup.resize(REVIEW_POPUP_WIDTH, REVIEW_POPUP_HEIGHT);
         self.popup.move_(x, y);
         self.popup.show_all();
         self.popup.move_(x, y);
         true
     }
+}
+
+fn review_surfaces_allowed(
+    is_x11: bool,
+    wayland_prepared: bool,
+    xdg_session_type: Option<&str>,
+    composited: bool,
+) -> bool {
+    is_x11 && !wayland_prepared && xdg_session_type != Some("wayland") && composited
 }
 
 /// X11-only underlines for the writing-review offer. Wayland never creates
@@ -1276,16 +1312,21 @@ pub(super) struct WritingReviewOverlay {
 impl WritingReviewOverlay {
     pub(super) fn new(sender: &Sender) -> Self {
         let display = gdk::Display::default();
-        let active = display
+        let is_x11 = display
             .as_ref()
-            .is_some_and(|d| d.type_().name().contains("X11"))
-            && !crate::platform::wayland::is_prepared()
-            && std::env::var("XDG_SESSION_TYPE").as_deref() != Ok("wayland");
+            .is_some_and(|d| d.type_().name().contains("X11"));
+        let session = std::env::var("XDG_SESSION_TYPE").ok();
         let composited =
             gdk::Screen::default().is_some_and(|s| s.is_composited() && s.rgba_visual().is_some());
+        let allowed = review_surfaces_allowed(
+            is_x11,
+            crate::platform::wayland::is_prepared(),
+            session.as_deref(),
+            composited,
+        );
         Self {
             sender: sender.clone(),
-            surfaces: (active && composited).then(|| ReviewSurfaces::new(sender)),
+            surfaces: allowed.then(|| ReviewSurfaces::new(sender)),
             offer: None,
             open: None,
         }
@@ -1307,7 +1348,11 @@ impl WritingReviewOverlay {
         if offer.id == 0 || offer.marks.is_empty() || offer.marks.len() > REVIEW_MARKS {
             return;
         }
+        let offer_id = offer.id;
         self.offer = Some(offer);
+        if let Some(surfaces) = &self.surfaces {
+            surfaces.active_id.set(offer_id);
+        }
         self.show_strips();
         // Geometry-only refreshes republish with a new id; the popup survives
         // while the same edit is still offered, and hides when it is gone.
@@ -1336,7 +1381,8 @@ impl WritingReviewOverlay {
     }
 
     pub(super) fn toggle(&mut self, index: usize) {
-        if self.open == Some(index) {
+        let visible = self.surfaces.as_ref().is_some_and(|s| s.popup.is_visible());
+        if visible && self.open == Some(index) {
             self.close_popup();
         } else {
             self.show_popup(index);
@@ -1378,9 +1424,41 @@ impl WritingReviewOverlay {
         self.offer = None;
         self.open = None;
         if let Some(surfaces) = &self.surfaces {
+            surfaces.active_id.set(0);
             surfaces.hide_strips();
             surfaces.close_popup();
         }
+    }
+
+    #[cfg(feature = "native-smoke")]
+    pub(super) fn smoke_strips(&self) -> Option<[(gtk::Window, gtk::DrawingArea); REVIEW_MARKS]> {
+        self.surfaces.as_ref().map(|surfaces| {
+            std::array::from_fn(|index| {
+                (
+                    surfaces.strips[index].0.clone(),
+                    surfaces.strips[index].1.clone(),
+                )
+            })
+        })
+    }
+
+    #[cfg(feature = "native-smoke")]
+    pub(super) fn smoke_popup(&self) -> Option<gtk::Window> {
+        self.surfaces
+            .as_ref()
+            .map(|surfaces| surfaces.popup.clone())
+    }
+
+    #[cfg(feature = "native-smoke")]
+    pub(super) fn smoke_popup_buttons(&self) -> Option<(gtk::Button, gtk::Button)> {
+        self.surfaces
+            .as_ref()
+            .and_then(|surfaces| surfaces.popup_buttons.borrow().clone())
+    }
+
+    #[cfg(feature = "native-smoke")]
+    pub(super) fn smoke_open_index(&self) -> Option<usize> {
+        self.open
     }
 }
 
@@ -1517,6 +1595,39 @@ mod tests {
         });
         assert!(PaintIdentity::from_event(&diagnostic_only, PresentationLane::Inline).is_some());
         assert!(ack(&diagnostic_only, "text").is_none());
+    }
+    #[test]
+    fn writing_review_surfaces_refuse_wayland_and_uncomposited_x11() {
+        assert!(review_surfaces_allowed(true, false, Some("x11"), true));
+        assert!(review_surfaces_allowed(true, false, None, true));
+        assert!(!review_surfaces_allowed(
+            false,
+            false,
+            Some("wayland"),
+            true
+        ));
+        assert!(!review_surfaces_allowed(true, true, Some("x11"), true));
+        assert!(!review_surfaces_allowed(true, false, Some("wayland"), true));
+        assert!(!review_surfaces_allowed(true, false, Some("x11"), false));
+        let (sender, receiver) = mpsc::channel();
+        let mut overlay = WritingReviewOverlay {
+            sender,
+            surfaces: None,
+            offer: None,
+            open: None,
+        };
+        overlay.present(&json!({
+            "id": 8,
+            "marks": [{
+                "rect": [10, 20, 80, 18],
+                "edit": {"kind": "grammar", "original": "She go", "replacement": "She goes"}
+            }]
+        }));
+        overlay.toggle(0);
+        assert!(overlay.open.is_none());
+        assert!(overlay.surfaces.is_none());
+        assert!(receiver.try_recv().is_err());
+        overlay.clear();
     }
     #[test]
     fn rectangles_refuse_nan_and_wrong_lengths() {

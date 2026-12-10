@@ -107,12 +107,96 @@ fn wait_for_native_map(window: &gtk::Window) -> Result<()> {
     }
     ensure!(
         mapped(window) && !expired.get(),
-        "X11 chooser did not map before its deadline (visible={}, mapped={}, native_viewable={}).",
+        "X11 overlay did not map before its deadline (visible={}, mapped={}, native_viewable={}).",
         window.is_visible(),
         window.is_mapped(),
         window.window().is_some_and(|native| native.is_viewable()),
     );
     Ok(())
+}
+
+fn rendered_strip_rgb(window: &gtk::Window, area: &gtk::DrawingArea) -> Result<(usize, usize)> {
+    use gdk::prelude::WindowExtManual;
+
+    ensure!(
+        window.is_visible()
+            && window.is_mapped()
+            && area.is_ancestor(window)
+            && area.is_visible()
+            && area.is_mapped(),
+        "Underline strip readback requires a mapped owned strip drawing area."
+    );
+    let clock = window
+        .frame_clock()
+        .context("Mapped writing-review strip has no frame clock.")?;
+    let loop_ = glib::MainLoop::new(None, false);
+    let painted = Rc::new(Cell::new(false));
+    let ready = painted.clone();
+    let done = loop_.clone();
+    let handler = clock.connect_after_paint(move |_| {
+        ready.set(true);
+        done.quit();
+    });
+    let expired = Rc::new(Cell::new(false));
+    let timed_out = expired.clone();
+    let done = loop_.clone();
+    let timeout = glib::timeout_add_local_once(Duration::from_secs(5), move || {
+        timed_out.set(true);
+        done.quit();
+    });
+    window.queue_draw();
+    clock.request_phase(gdk::FrameClockPhase::AFTER_PAINT);
+    loop_.run();
+    clock.disconnect(handler);
+    if !expired.get() {
+        timeout.remove();
+    }
+    ensure!(
+        painted.get() && !expired.get(),
+        "GTK did not render the writing-review underline frame."
+    );
+    let widget: &gtk::Widget = area.upcast_ref();
+    let width = widget.allocated_width();
+    let height = widget.allocated_height();
+    ensure!(
+        width > 0 && height > 0,
+        "Writing-review strip has no allocation."
+    );
+    let native = widget
+        .window()
+        .context("Mapped writing-review strip has no native drawable.")?;
+    ensure!(
+        native.is_viewable()
+            && widget.is_mapped()
+            && window.is_mapped()
+            && native.display() == gtk::prelude::WidgetExt::display(window),
+        "Writing-review strip readback left the owned display."
+    );
+    native.display().sync();
+    let pixels = native
+        .pixbuf(0, 0, width, height)
+        .context("Cannot read the rendered writing-review strip drawable.")?;
+    let bytes = pixels.read_pixel_bytes();
+    let channels = pixels.n_channels() as usize;
+    let stride = pixels.rowstride() as usize;
+    let w = pixels.width() as usize;
+    let mut red = 0usize;
+    let mut green = 0usize;
+    for y in 0..pixels.height() as usize {
+        let row = &bytes.as_ref()[y * stride..y * stride + w * channels];
+        for pixel in row.chunks_exact(channels) {
+            if channels == 4 && pixel[3] < 128 {
+                continue;
+            }
+            let (r, g, b) = (pixel[0], pixel[1], pixel[2]);
+            if r > 180 && g < 100 && b < 100 {
+                red += 1;
+            } else if g > 100 && r < 80 && b < 80 {
+                green += 1;
+            }
+        }
+    }
+    Ok((red, green))
 }
 
 fn rendered_snapshot(
@@ -469,6 +553,7 @@ struct Scenario {
     checks: Vec<String>,
     images: Vec<String>,
     choice_result: Value,
+    writing_review_result: Value,
     catalog_details: Vec<Value>,
     catalog_before: Option<Config>,
     before: String,
@@ -841,6 +926,225 @@ impl Scenario {
         };
         result
     }
+    fn writing_review_fixture(&mut self, s: &Shell) -> Result<()> {
+        let (sender, receiver) = mpsc::channel();
+        let mut review = overlay::WritingReviewOverlay::new(&sender);
+        let Some(strips) = review.smoke_strips() else {
+            self.writing_review_result = json!({
+                "outcome": "unexercised",
+                "reason": "Missing prerequisite: composited X11 display with RGBA visual"
+            });
+            return Ok(());
+        };
+        let popup = review
+            .smoke_popup()
+            .context("Missing writing-review popup window")?;
+        self.writing_review_result = json!({
+            "outcome": "failed",
+            "reason": "Native writing-review setup did not complete"
+        });
+        let native = s
+            .settings
+            .window
+            .window()
+            .context("Settings drawable unavailable")?;
+        let monitor = native
+            .display()
+            .monitor_at_window(&native)
+            .context("Settings monitor unavailable")?;
+        let bounds = monitor.workarea();
+        let scale = f64::from(monitor.scale_factor());
+        let offer_8 = json!({
+            "id": 8,
+            "marks": [
+                {
+                    "rect": [
+                        f64::from(bounds.x() + 24) * scale,
+                        f64::from(bounds.y() + 40) * scale,
+                        96. * scale,
+                        18. * scale
+                    ],
+                    "edit": {
+                        "kind": "grammar",
+                        "original": "She go",
+                        "replacement": "She goes"
+                    }
+                },
+                {
+                    "rect": [
+                        f64::from(bounds.x() + 140) * scale,
+                        f64::from(bounds.y() + 40) * scale,
+                        112. * scale,
+                        18. * scale
+                    ],
+                    "edit": {
+                        "kind": "style",
+                        "original": "at this point in time",
+                        "replacement": "now"
+                    }
+                }
+            ]
+        });
+        let offer_9 = json!({
+            "id": 9,
+            "marks": [
+                {
+                    "rect": [
+                        f64::from(bounds.x() + 28) * scale,
+                        f64::from(bounds.y() + 40) * scale,
+                        96. * scale,
+                        18. * scale
+                    ],
+                    "edit": {
+                        "kind": "grammar",
+                        "original": "She go",
+                        "replacement": "She goes"
+                    }
+                },
+                {
+                    "rect": [
+                        f64::from(bounds.x() + 144) * scale,
+                        f64::from(bounds.y() + 40) * scale,
+                        112. * scale,
+                        18. * scale
+                    ],
+                    "edit": {
+                        "kind": "style",
+                        "original": "at this point in time",
+                        "replacement": "now"
+                    }
+                }
+            ]
+        });
+        let non_activating = |window: &gtk::Window| -> bool {
+            !window.is_active()
+                && !window.has_toplevel_focus()
+                && window
+                    .window()
+                    .and_then(|native| overlay::keyboard_focus_within(&native))
+                    == Some(false)
+        };
+        let result = (|| -> Result<()> {
+            review.present(&offer_8);
+            wait_for_native_map(&strips[0].0)?;
+            wait_for_native_map(&strips[1].0)?;
+            ensure!(
+                strips[0].0.is_visible()
+                    && strips[1].0.is_visible()
+                    && !strips[2].0.is_visible()
+                    && !popup.is_visible(),
+                "X11 writing-review did not show marks 0..2 with unused mark 2 and popup hidden."
+            );
+            ensure!(
+                non_activating(&strips[0].0) && non_activating(&strips[1].0),
+                "X11 writing-review underline strips took keyboard focus."
+            );
+            let (red_0, green_0) = rendered_strip_rgb(&strips[0].0, &strips[0].1)?;
+            let (red_1, green_1) = rendered_strip_rgb(&strips[1].0, &strips[1].1)?;
+            ensure!(
+                red_0 > 0 && green_0 == 0 && green_1 > 0 && red_1 == 0,
+                "X11 writing-review strips did not render distinct grammar red and style green pixels (mark0={red_0}/{green_0}, mark1={red_1}/{green_1})."
+            );
+            review.toggle(0);
+            wait_for_native_map(&popup)?;
+            ensure!(
+                review.smoke_open_index() == Some(0)
+                    && popup.is_visible()
+                    && non_activating(&popup),
+                "Opening grammar review popup failed or took keyboard focus."
+            );
+            self.capture(&popup, "writing-review-popup.png")?;
+            let (stale_apply, _) = review
+                .smoke_popup_buttons()
+                .context("Missing writing-review popup buttons for offer 8")?;
+            // Geometry-refreshed offer 9 keeps the matching popup open, while
+            // the stale Apply button from offer 8 must remain completely inert.
+            review.present(&offer_9);
+            wait_for_native_map(&popup)?;
+            ensure!(
+                review.smoke_open_index() == Some(0) && popup.is_visible(),
+                "Geometry refresh to offer 9 lost the matching open review popup."
+            );
+            stale_apply.clicked();
+            ensure!(
+                receiver.try_iter().next().is_none() && popup.is_visible(),
+                "Stale Apply button from superseded offer 8 emitted an action or hid offer 9."
+            );
+            review.toggle(1);
+            wait_for_native_map(&popup)?;
+            ensure!(
+                review.smoke_open_index() == Some(1)
+                    && popup.is_visible()
+                    && non_activating(&popup),
+                "Switching to style review popup failed or took keyboard focus."
+            );
+            let (apply, _) = review
+                .smoke_popup_buttons()
+                .context("Missing style review popup buttons")?;
+            apply.clicked();
+            let apply_actions: Vec<_> = receiver.try_iter().collect();
+            ensure!(
+                matches!(
+                    apply_actions.as_slice(),
+                    [UiAction::Command(Command::ApplyWritingReview {
+                        id: 9,
+                        index: 1
+                    })]
+                ) && !popup.is_visible(),
+                "Clicking Apply did not emit ApplyWritingReview(9, 1) and hide the popup."
+            );
+            // Reopening after Apply/Dismiss must succeed on the first toggle.
+            review.toggle(0);
+            wait_for_native_map(&popup)?;
+            ensure!(
+                review.smoke_open_index() == Some(0) && popup.is_visible(),
+                "Reopening grammar popup after Apply required more than one toggle."
+            );
+            let (_, dismiss) = review
+                .smoke_popup_buttons()
+                .context("Missing reopened grammar popup buttons")?;
+            dismiss.clicked();
+            let dismiss_actions: Vec<_> = receiver.try_iter().collect();
+            ensure!(
+                matches!(
+                    dismiss_actions.as_slice(),
+                    [UiAction::Command(Command::DismissWritingReview {
+                        id: 9,
+                        index: 0
+                    })]
+                ) && !popup.is_visible(),
+                "Clicking Dismiss did not emit DismissWritingReview(9, 0) and hide the popup."
+            );
+            review.clear();
+            apply.clicked();
+            ensure!(
+                strips.iter().all(|(window, _)| !window.is_visible())
+                    && !popup.is_visible()
+                    && review.smoke_open_index().is_none()
+                    && receiver.try_iter().next().is_none(),
+                "Cleared writing-review overlay left a visible surface or emitted a stale action."
+            );
+            self.check(
+                true,
+                "X11 writing-review renders red/green underlines, opens non-activating popup, emits Apply/Dismiss and refuses stale buttons",
+            )?;
+            Ok(())
+        })();
+        review.clear();
+        self.writing_review_result = match &result {
+            Ok(()) => json!({
+                "outcome": "passed",
+                "screenshot": "writing-review-popup.png",
+                "readback": "owned-drawing-area-and-popup-native-drawable"
+            }),
+            Err(error) => json!({
+                "outcome": "failed",
+                "reason": error.to_string(),
+                "readback": "owned-drawing-area-and-popup-native-drawable"
+            }),
+        };
+        result
+    }
     fn answer(&self, parent: &gtk::Window, title: &str, response: gtk::ResponseType) {
         eprintln!(
             "[native-linux-smoke] stage={} awaiting modal {title:?}, parent={:?}",
@@ -935,7 +1239,22 @@ impl Scenario {
         }
         match self.step {
             0 => {
-                if !self.wait(s.settings.window.is_mapped(), 10, "Settings mapping")? {
+                let composited = gdk::Screen::default()
+                    .is_some_and(|screen| screen.is_composited() && screen.rgba_visual().is_some());
+                let focused = !composited
+                    || s.settings
+                        .window
+                        .window()
+                        .and_then(|native| overlay::keyboard_focus_within(&native))
+                        == Some(true);
+                if s.settings.window.is_mapped() && !focused {
+                    s.settings.window.present();
+                }
+                if !self.wait(
+                    s.settings.window.is_mapped() && focused,
+                    10,
+                    "Settings mapping and focus",
+                )? {
                     return Ok(());
                 }
                 self.check(
@@ -948,6 +1267,7 @@ impl Scenario {
                 )?;
                 self.check(s.settings.smoke_inventory(),"every Config field has its canonical native control or explicit service editor")?;
                 self.choice_subsequence(s)?;
+                self.writing_review_fixture(s)?;
                 s.settings.show_pane(PANES[0]);
                 self.next();
             }
@@ -2088,6 +2408,7 @@ pub(super) fn run(output: &Path) -> Result<i32> {
         checks: Vec::new(),
         images: Vec::new(),
         choice_result: json!({"outcome":"unexercised","reason":"Scenario not reached"}),
+        writing_review_result: json!({"outcome":"unexercised","reason":"Scenario not reached"}),
         catalog_details: Vec::new(),
         catalog_before: None,
         before: String::new(),
@@ -2184,6 +2505,7 @@ pub(super) fn run(output: &Path) -> Result<i32> {
     let mut receipt = receipt;
     receipt["dbus_linkage"] = dbus_linkage;
     receipt["choice_subsequence"] = scenario.choice_result.clone();
+    receipt["writing_review"] = scenario.writing_review_result.clone();
     receipt["catalog_memory_details"] = json!({
         "source":"real Models dialog and runtime catalogue inventory",
         "entries":scenario.catalog_details,

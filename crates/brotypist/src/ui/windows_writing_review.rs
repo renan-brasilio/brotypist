@@ -17,8 +17,8 @@ use windows::{
 };
 
 const MARKS: usize = 3;
-const APPLY_ID: usize = 101;
-const DISMISS_ID: usize = 102;
+pub(super) const APPLY_ID: usize = 101;
+pub(super) const DISMISS_ID: usize = 102;
 const KIND_STYLE_BIT: usize = 1 << 16;
 const POPUP_WIDTH: f64 = 320.0;
 const POPUP_HEIGHT: f64 = 124.0;
@@ -82,6 +82,9 @@ unsafe fn mark_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         return LRESULT(MA_NOACTIVATE as isize);
     }
     if msg == WM_LBUTTONDOWN {
+        if !unsafe { IsWindowVisible(hwnd).as_bool() } {
+            return LRESULT(0);
+        }
         let data = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as usize;
         let index = data & 0xffff;
         if index < MARKS {
@@ -89,7 +92,7 @@ unsafe fn mark_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         }
         return LRESULT(0);
     }
-    if msg == WM_PAINT {
+    if matches!(msg, WM_PAINT | WM_PRINTCLIENT) {
         unsafe {
             let data = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as usize;
             let color = if data & KIND_STYLE_BIT != 0 {
@@ -98,7 +101,11 @@ unsafe fn mark_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 GRAMMAR_COLOR
             };
             let mut ps = PAINTSTRUCT::default();
-            let dc = BeginPaint(hwnd, &mut ps);
+            let dc = if msg == WM_PRINTCLIENT {
+                HDC(wp.0 as *mut _)
+            } else {
+                BeginPaint(hwnd, &mut ps)
+            };
             let mut rect = RECT::default();
             if GetClientRect(hwnd, &mut rect).is_ok() {
                 let bg = CreateSolidBrush(COLORREF(0xff00ff));
@@ -115,7 +122,9 @@ unsafe fn mark_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 FillRect(dc, &line, brush);
                 let _ = DeleteObject(brush.into());
             }
-            let _ = EndPaint(hwnd, &ps);
+            if msg == WM_PAINT {
+                let _ = EndPaint(hwnd, &ps);
+            }
             return LRESULT(0);
         }
     }
@@ -134,6 +143,9 @@ unsafe fn popup_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         return LRESULT(MA_NOACTIVATE as isize);
     }
     if msg == WM_COMMAND {
+        if !unsafe { IsWindowVisible(hwnd).as_bool() } {
+            return LRESULT(0);
+        }
         match wp.0 & 0xffff {
             APPLY_ID => push_click(ReviewClick::Apply),
             DISMISS_ID => push_click(ReviewClick::Dismiss),
@@ -268,6 +280,8 @@ impl WritingReviewOverlay {
     }
 
     pub fn present(&mut self, event: &Value) {
+        // Any queued mark/action clicks belong to the superseded offer.
+        CLICKS.with(|q| q.borrow_mut().clear());
         let Ok(mut offer) = serde_json::from_value::<Offer>(event.clone()) else {
             self.clear();
             return;
@@ -326,6 +340,7 @@ impl WritingReviewOverlay {
                     .is_ok()
                     {
                         let _ = InvalidateRect(Some(*hwnd), None, true);
+                        let _ = UpdateWindow(*hwnd);
                         shown += 1;
                     } else {
                         let _ = ShowWindow(*hwnd, SW_HIDE);
@@ -451,6 +466,7 @@ impl WritingReviewOverlay {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
             let _ = InvalidateRect(Some(self.popup), None, true);
+            let _ = UpdateWindow(self.popup);
         }
         self.open_index = Some(index);
     }
@@ -513,6 +529,26 @@ impl WritingReviewOverlay {
             }
         }
         CLICKS.with(|q| q.borrow_mut().clear());
+    }
+
+    #[cfg(feature = "native-smoke")]
+    pub(super) fn smoke_marks(&self) -> [HWND; MARKS] {
+        self.marks
+    }
+
+    #[cfg(feature = "native-smoke")]
+    pub(super) fn smoke_popup(&self) -> HWND {
+        self.popup
+    }
+
+    #[cfg(feature = "native-smoke")]
+    pub(super) fn smoke_controls(&self) -> (HWND, HWND, HWND, HWND) {
+        (self.header, self.body, self.apply, self.dismiss)
+    }
+
+    #[cfg(feature = "native-smoke")]
+    pub(super) fn smoke_open_index(&self) -> Option<usize> {
+        self.open_index
     }
 }
 

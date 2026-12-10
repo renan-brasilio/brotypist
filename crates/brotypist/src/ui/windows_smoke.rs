@@ -831,6 +831,296 @@ fn chooser_fixture(instance: HINSTANCE, output: &Path, receipt: &mut Value) -> R
     Ok(())
 }
 
+fn capture_bgra(hwnd: HWND) -> Result<Vec<u8>> {
+    unsafe {
+        owned(hwnd)?;
+        let mut rect = RECT::default();
+        GetWindowRect(hwnd, &mut rect)?;
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        ensure!(
+            (1..=8192).contains(&width) && (1..=8192).contains(&height),
+            "Owned writing-review bitmap bounds are invalid."
+        );
+        let dc = CreateCompatibleDC(None);
+        ensure!(!dc.0.is_null(), "Owned writing-review DC is unavailable.");
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let bitmap = match CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
+            Ok(bitmap) => bitmap,
+            Err(error) => {
+                let _ = DeleteDC(dc);
+                return Err(error.into());
+            }
+        };
+        let old = SelectObject(dc, bitmap.into());
+        let _capture = Capture { dc, bitmap, old };
+        ensure!(
+            !bits.is_null() && !old.0.is_null() && old.0 as isize != -1,
+            "Owned writing-review bitmap could not be selected."
+        );
+        ensure!(
+            PrintWindow(hwnd, dc, PRINT_WINDOW_FLAGS(0)).as_bool(),
+            "Owned writing-review window could not render via PrintWindow."
+        );
+        ensure!(
+            GdiFlush().as_bool(),
+            "Owned writing-review GDI flush failed."
+        );
+        let bytes =
+            std::slice::from_raw_parts(bits.cast::<u8>(), width as usize * height as usize * 4);
+        Ok(bytes.to_vec())
+    }
+}
+
+fn strip_color_counts(bgra: &[u8]) -> (usize, usize) {
+    let mut red = 0usize;
+    let mut green = 0usize;
+    for pixel in bgra.chunks_exact(4) {
+        let (b, g, r) = (pixel[0], pixel[1], pixel[2]);
+        if r > 180 && g < 100 && b < 100 {
+            red += 1;
+        } else if g > 100 && r < 80 && b < 80 {
+            green += 1;
+        }
+    }
+    (red, green)
+}
+
+fn writing_review_fixture(instance: HINSTANCE, output: &Path, receipt: &mut Value) -> Result<()> {
+    let mut review = writing_review::WritingReviewOverlay::new(instance)?;
+    let marks = review.smoke_marks();
+    let popup = review.smoke_popup();
+    let (header, body, apply, dismiss) = review.smoke_controls();
+    for hwnd in marks {
+        owned(hwnd)?;
+    }
+    owned(popup)?;
+    for child in [header, body, apply, dismiss] {
+        owned(child)?;
+    }
+    let mut work = RECT::default();
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some((&mut work as *mut RECT).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )?;
+    }
+    let foreground = unsafe { GetForegroundWindow() };
+    let offer_8 = json!({
+        "id": 8,
+        "marks": [
+            {
+                "rect": [work.left + 24, work.top + 40, 96, 18],
+                "edit": {
+                    "kind": "grammar",
+                    "original": "She go",
+                    "replacement": "She goes"
+                }
+            },
+            {
+                "rect": [work.left + 140, work.top + 40, 112, 18],
+                "edit": {
+                    "kind": "style",
+                    "original": "at this point in time",
+                    "replacement": "now"
+                }
+            }
+        ]
+    });
+    review.present(&offer_8);
+    ensure!(
+        unsafe {
+            GetForegroundWindow() == foreground
+                && IsWindowVisible(marks[0]).as_bool()
+                && IsWindowVisible(marks[1]).as_bool()
+                && !IsWindowVisible(marks[2]).as_bool()
+                && !IsWindowVisible(popup).as_bool()
+        },
+        "Writing-review underlines did not show marks 0..2 without stealing focus."
+    );
+    let (red_0, green_0) = strip_color_counts(&capture_bgra(marks[0])?);
+    let (red_1, green_1) = strip_color_counts(&capture_bgra(marks[1])?);
+    ensure!(
+        red_0 > 0 && green_0 == 0 && green_1 > 0 && red_1 == 0,
+        "Writing-review underline colors did not render distinct grammar red and style green strips (mark0={red_0}/{green_0}, mark1={red_1}/{green_1})."
+    );
+    unsafe {
+        SendMessageW(
+            marks[0],
+            WM_LBUTTONDOWN,
+            Some(WPARAM(1)),
+            Some(LPARAM(4 | (2 << 16))),
+        );
+    }
+    ensure!(
+        review.take_actions().is_empty()
+            && review.smoke_open_index() == Some(0)
+            && unsafe { IsWindowVisible(popup).as_bool() && GetForegroundWindow() == foreground }
+            && text(header) == "Grammar correction"
+            && text(body) == "She go  ->  She goes",
+        "Clicking grammar underline did not open the non-activating review popup with expected text."
+    );
+    let popup_path = output.join("writing-review-popup.png");
+    capture(popup, &popup_path, &[header, body, apply, dismiss])?;
+    receipt["screenshots"].as_array_mut().unwrap().push(json!({
+        "file": "writing-review-popup.png",
+        "method": "PrintWindow-owned-hwnd",
+        "pid": std::process::id()
+    }));
+    // Queue an Apply click for offer 8, then replace with geometry-refreshed offer 9:
+    // the stale click must be discarded while the popup remains open on the matching edit.
+    unsafe {
+        SendMessageW(
+            popup,
+            WM_COMMAND,
+            Some(WPARAM(
+                writing_review::APPLY_ID | ((STN_CLICKED as usize) << 16),
+            )),
+            Some(LPARAM(apply.0 as isize)),
+        );
+    }
+    let offer_9 = json!({
+        "id": 9,
+        "marks": [
+            {
+                "rect": [work.left + 28, work.top + 40, 96, 18],
+                "edit": {
+                    "kind": "grammar",
+                    "original": "She go",
+                    "replacement": "She goes"
+                }
+            },
+            {
+                "rect": [work.left + 144, work.top + 40, 112, 18],
+                "edit": {
+                    "kind": "style",
+                    "original": "at this point in time",
+                    "replacement": "now"
+                }
+            }
+        ]
+    });
+    review.present(&offer_9);
+    ensure!(
+        review.take_actions().is_empty()
+            && review.smoke_open_index() == Some(0)
+            && unsafe { IsWindowVisible(popup).as_bool() && GetForegroundWindow() == foreground },
+        "A stale Apply click survived offer replacement or geometry refresh lost the matching popup."
+    );
+    unsafe {
+        SendMessageW(
+            marks[1],
+            WM_LBUTTONDOWN,
+            Some(WPARAM(1)),
+            Some(LPARAM(4 | (2 << 16))),
+        );
+    }
+    ensure!(
+        review.take_actions().is_empty()
+            && review.smoke_open_index() == Some(1)
+            && unsafe { IsWindowVisible(popup).as_bool() && GetForegroundWindow() == foreground }
+            && text(header) == "Wording suggestion"
+            && text(body) == "at this point in time  ->  now",
+        "Clicking style underline did not switch the non-activating popup to the wording suggestion."
+    );
+    unsafe {
+        SendMessageW(
+            popup,
+            WM_COMMAND,
+            Some(WPARAM(
+                writing_review::APPLY_ID | ((STN_CLICKED as usize) << 16),
+            )),
+            Some(LPARAM(apply.0 as isize)),
+        );
+    }
+    let apply_actions = review.take_actions();
+    ensure!(
+        matches!(
+            apply_actions.as_slice(),
+            [Command::ApplyWritingReview { id: 9, index: 1 }]
+        ) && review.smoke_open_index().is_none()
+            && unsafe { !IsWindowVisible(popup).as_bool() && GetForegroundWindow() == foreground },
+        "Clicking Apply did not emit ApplyWritingReview for offer 9 index 1 and hide the popup without taking focus."
+    );
+    unsafe {
+        SendMessageW(
+            marks[0],
+            WM_LBUTTONDOWN,
+            Some(WPARAM(1)),
+            Some(LPARAM(4 | (2 << 16))),
+        );
+    }
+    ensure!(
+        review.take_actions().is_empty() && review.smoke_open_index() == Some(0),
+        "Reopening grammar mark after Apply failed."
+    );
+    unsafe {
+        SendMessageW(
+            popup,
+            WM_COMMAND,
+            Some(WPARAM(
+                writing_review::DISMISS_ID | ((STN_CLICKED as usize) << 16),
+            )),
+            Some(LPARAM(dismiss.0 as isize)),
+        );
+    }
+    let dismiss_actions = review.take_actions();
+    ensure!(
+        matches!(
+            dismiss_actions.as_slice(),
+            [Command::DismissWritingReview { id: 9, index: 0 }]
+        ) && review.smoke_open_index().is_none()
+            && unsafe { !IsWindowVisible(popup).as_bool() },
+        "Clicking Dismiss did not emit DismissWritingReview for offer 9 index 0 and hide the popup."
+    );
+    review.clear();
+    unsafe {
+        SendMessageW(
+            marks[0],
+            WM_LBUTTONDOWN,
+            Some(WPARAM(1)),
+            Some(LPARAM(4 | (2 << 16))),
+        );
+        SendMessageW(
+            popup,
+            WM_COMMAND,
+            Some(WPARAM(
+                writing_review::APPLY_ID | ((STN_CLICKED as usize) << 16),
+            )),
+            Some(LPARAM(apply.0 as isize)),
+        );
+    }
+    ensure!(
+        review.take_actions().is_empty()
+            && review.smoke_open_index().is_none()
+            && unsafe {
+                marks.iter().all(|hwnd| !IsWindowVisible(*hwnd).as_bool())
+                    && !IsWindowVisible(popup).as_bool()
+                    && GetForegroundWindow() == foreground
+            },
+        "Cleared writing-review overlay left a visible surface or accepted a stale click."
+    );
+    passed(
+        receipt,
+        "native-writing-review-underlines-popup-apply-dismiss-and-stale-click-refusal",
+    );
+    Ok(())
+}
+
 fn exercise(output: &Path, receipt: &mut Value) -> Result<bool> {
     let native = NativeEnvironment::new()?;
     let mut power = crate::power::PowerSampler::start()?;
@@ -873,6 +1163,7 @@ fn exercise(output: &Path, receipt: &mut Value) -> Result<bool> {
         passed(receipt, "actual-owned-shell-visible-with-no-tray-recovery");
         chooser_fixture(native.instance, output, receipt)?;
         paint_coverage_fixture(native.instance, receipt)?;
+        writing_review_fixture(native.instance, output, receipt)?;
         for index in 0..PANES.len() {
             pane(&mut shell, index, &clipboard)?;
             screenshot(&shell, output, &format!("settings-{index}"), receipt)?;
