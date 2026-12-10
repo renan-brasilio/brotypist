@@ -763,6 +763,20 @@ impl Settings {
         // Live messages grow from measured text instead of reserving stale multi-line padding.
         self.custom(view, 24.);
     }
+    /// A row whose right-hand value is refreshed through `set_live(key, ..)`.
+    fn value_row(&mut self, key: &str, title: &str, detail: &str) {
+        let view = self.kit.label("—", rect(0., 0., 250., 18.), 13., false);
+        unsafe {
+            // NSTextAlignmentRight on Apple Silicon (iOS-compatible ABI values).
+            let _: () = msg_send![&*view, setAlignment: 2usize];
+            let color: *mut AnyObject =
+                msg_send![AnyClass::get(c"NSColor").unwrap(), secondaryLabelColor];
+            let _: () = msg_send![&*view, setTextColor: color];
+        }
+        identify(&view, &format!("inklow.{}.{key}", self.current_pane), title);
+        self.live.insert(key.into(), view.clone());
+        self.row(title, detail, Some(view));
+    }
     fn button(&mut self, title: &str, id: &str, action: UiAction) -> Obj {
         let view = self.kit.button(title, id, rect(0., 0., 530., 28.), action);
         self.live.insert(id.into(), view.clone());
@@ -1927,21 +1941,6 @@ impl Settings {
         self.note("Word-tool shortcuts are in Shortcuts. Enabling a lab never makes unsupported or private fields eligible.");
     }
     fn statistics(&mut self, c: &Config) {
-        self.section("Session Diagnostics");
-        self.live_label(
-            "sessionDiagnostics",
-            "inklow.statistics.sessionDiagnostics",
-            "",
-            140.,
-        );
-        self.note("In-memory, content-free measurements. Missing stages and native drawing remain unavailable, never zero. Captured-to-drawn time is not physical-key latency. Export only when you choose; no writing, target identities or paths are included in the diagnostic payload.");
-        self.action_row(
-            "Request diagnostics",
-            "Export the typed, content-free session snapshot to a private local file.",
-            "Export Diagnostics…",
-            "inklow.statistics.exportDiagnostics",
-            UiAction::DiagnosticsExport,
-        );
         self.section("Today’s Activity");
         self.live_label("today", "inklow.statistics.today", "", 38.);
         self.toggle(
@@ -2000,7 +1999,13 @@ impl Settings {
         let chart = Chart::new(&self.kit);
         self.custom(chart.root.clone(), 300.);
         self.chart = Some(chart);
-        self.live_label("totals", "inklow.statistics.totals", "", 78.);
+        self.value_row("statTotal", "Total", "For the selected time range and metric.");
+        self.value_row("statAverage", "Average per active day", "Days with at least one accepted suggestion.");
+        self.value_row(
+            "statSaved",
+            "Estimated time saved",
+            "Assumes typing 5 characters per second.",
+        );
         let table = Table::new(
             &self.kit,
             "inklow.statistics.table",
@@ -2022,6 +2027,30 @@ impl Settings {
             "inklow.statistics.clear",
             UiAction::ClearStatistics,
         );
+        self.section("This Session");
+        self.value_row(
+            "sessionRequests",
+            "Suggestion requests",
+            "Finished, cancelled, or ended with nothing to suggest.",
+        );
+        self.value_row(
+            "sessionWork",
+            "Model work",
+            "Tokens generated, and earlier text reused from the model’s cache.",
+        );
+        self.value_row(
+            "sessionLatest",
+            "Latest suggestion",
+            "How it ended, and how long after reading the text it was ready.",
+        );
+        self.action_row(
+            "Diagnostics file",
+            "Save detailed timings to a file you choose, for bug reports.",
+            "Export Diagnostics…",
+            "inklow.statistics.exportDiagnostics",
+            UiAction::DiagnosticsExport,
+        );
+        self.note("Measured in memory for this session only and reset when BroTypist quits. No writing, app names or file paths are recorded.");
     }
     fn about(&mut self, c: &Config) {
         let icon = obj("NSImageView");
@@ -2035,27 +2064,39 @@ impl Settings {
         self.custom(icon, 88.);
         let wordmark = wordmark(&self.kit, 550., 44., 32.);
         self.custom(wordmark, 44.);
-        self.row(&format!("Version {}",env!("CARGO_PKG_VERSION")),"Local-first predictive typing. A menu utility, not a document editor. No account, subscription or telemetry.",None);
+        self.row("Local-first predictive typing","A menu utility, not a document editor. No account, subscription or telemetry.",None);
         self.section("Software Updates");
-        self.live_label(
-            "updateStatus",
-            "inklow.about.updateStatus",
-            "No update check has run yet.",
-            95.,
+        self.value_row("updateInstalled", "Installed version", "");
+        self.value_row("updateLatest", "Latest release", "");
+        self.action_row(
+            "Check now",
+            "Downloads and installation always ask for your approval first.",
+            "Check for Updates…",
+            "inklow.about.update.primary",
+            UiAction::UpdateCheck,
         );
+        self.toggle(c,"check_updates_automatically","Check automatically","At launch, at most once a day.");
         let progress = self
             .kit
             .progress("inklow.about.updateProgress", rect(0., 0., 550., 16.));
         self.live.insert("updateProgress".into(), progress.clone());
         self.custom(progress, 16.);
-        self.action_row(
-            "Software update",
-            "Downloads and installation require your approval.",
-            "Check for Updates…",
-            "inklow.about.update.primary",
-            UiAction::UpdateCheck,
+        self.live_label(
+            "updateStatus",
+            "inklow.about.updateStatus",
+            "No update check has run yet.",
+            40.,
         );
-        self.toggle(c,"check_updates_automatically","Check automatically","Checks signed releases at launch at most once a day. Downloads and installation require approval.");
+        if let Some(view) = self.live.get("updateStatus") {
+            unsafe {
+                let font: *mut AnyObject =
+                    msg_send![AnyClass::get(c"NSFont").unwrap(), systemFontOfSize: 11.5f64];
+                let _: () = msg_send![&**view, setFont: font];
+                let color: *mut AnyObject =
+                    msg_send![AnyClass::get(c"NSColor").unwrap(), secondaryLabelColor];
+                let _: () = msg_send![&**view, setTextColor: color];
+            }
+        }
         self.note("This app is not notarized. macOS may require per-app Open Anyway approval in Privacy & Security. Approve only this app if trusted; never disable Gatekeeper. Permissions may need approval again after updating.");
         self.section("BroTypist");
         for (title, detail, button, id, url) in [
@@ -2263,7 +2304,7 @@ impl Settings {
                     &c.model
                 });
             let label = format!(
-                "{}\n{active}\nVersion {}",
+                "Suggestions: {}\nModel: {active}\nBroTypist {}",
                 if status["enabled"].as_bool() == Some(true) {
                     "On"
                 } else {
@@ -2306,12 +2347,36 @@ impl Settings {
                 self.set_live("spellingAvailability", message);
             }
         }
-        self.set_live(
-            "sessionDiagnostics",
-            status["session_diagnostics"]
-                .as_str()
-                .unwrap_or("Session measurements unavailable."),
-        );
+        if self.live.contains_key("sessionRequests") {
+            let session = &status["session_summary"];
+            let n = |key: &str| session[key].as_u64().unwrap_or(0);
+            self.set_live(
+                "sessionRequests",
+                &format!(
+                    "{} finished · {} cancelled · {} empty",
+                    n("finished"),
+                    n("cancelled"),
+                    n("no_offer")
+                ),
+            );
+            self.set_live(
+                "sessionWork",
+                &format!(
+                    "{} generated · {} reused",
+                    grouped(n("sampled_tokens")),
+                    grouped(n("reused_tokens"))
+                ),
+            );
+            let latest = &session["latest"];
+            let latest = match latest["outcome"].as_str() {
+                None => "None yet".to_string(),
+                Some(outcome) => match latest["ready_ms"].as_f64() {
+                    Some(ms) => format!("{outcome} · ready in {ms:.0} ms"),
+                    None => outcome.to_string(),
+                },
+            };
+            self.set_live("sessionLatest", &latest);
+        }
         if self.live.contains_key("historyPolicy") {
             self.set_live(
                 "historyPolicy",
@@ -3027,7 +3092,35 @@ impl Settings {
             .as_f64()
             .unwrap_or(0.)
             / scale;
-        self.set_live("totals",&format!("Total: {total:.1} · Average per active day ({} active days): {average:.1}\nEstimated time saved: ≈{} minutes (accepted characters ÷ 5 gives seconds).",stats["active_days"].as_u64().unwrap_or(0),minutes(stats["estimated_seconds"].as_f64().unwrap_or(0.))));
+        let unit = match self.stat_metric.as_str() {
+            "words" => "words",
+            "characters" => "characters",
+            "estimated_seconds" => "minutes",
+            _ => "completions",
+        };
+        let amount = |value: f64| {
+            if unit == "minutes" || value.fract().abs() > f64::EPSILON {
+                format!("{value:.1}")
+            } else {
+                grouped(value as u64)
+            }
+        };
+        let days = stats["active_days"].as_u64().unwrap_or(0);
+        self.set_live("statTotal", &format!("{} {unit}", amount(total)));
+        self.set_live(
+            "statAverage",
+            &format!(
+                "{average:.1} {unit} · {days} {}",
+                if days == 1 { "day" } else { "days" }
+            ),
+        );
+        self.set_live(
+            "statSaved",
+            &format!(
+                "≈ {} minutes",
+                minutes(stats["estimated_seconds"].as_f64().unwrap_or(0.))
+            ),
+        );
     }
     fn refresh_updates(&self, status: &Value, update: &Value) {
         if !self.live.contains_key("updateStatus") {
@@ -3037,17 +3130,24 @@ impl Settings {
         let termination = status["termination_requested"].as_bool().unwrap_or(false);
         let handoff = status["update_handoff"].as_bool().unwrap_or(false);
         let committed = status["update_committed"].as_bool().unwrap_or(false);
-        let heading = format!(
-            "Installed: {}{}",
+        self.set_live(
+            "updateInstalled",
             update["current_version"]
                 .as_str()
                 .unwrap_or(env!("CARGO_PKG_VERSION")),
-            update["version"]
-                .as_str()
-                .filter(|v| !v.is_empty())
-                .map(|v| format!(" · Release: {v}"))
-                .unwrap_or_default()
         );
+        let latest = update["version"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if state == "checking" {
+                    "Checking…".into()
+                } else {
+                    "Not checked yet".into()
+                }
+            });
+        self.set_live("updateLatest", &latest);
         let message = if termination {
             if handoff {
                 "Finishing local work before installing…"
@@ -3073,17 +3173,19 @@ impl Settings {
         let total = update["total"].as_f64().unwrap_or(0.);
         let transfer = if state == "downloading" {
             if total > 0. {
-                format!("\n{:.1} of {:.1} MB", received / 1e6, total / 1e6)
+                format!(" ({:.1} of {:.1} MB)", received / 1e6, total / 1e6)
             } else {
-                format!("\n{:.1} MB received", received / 1e6)
+                format!(" ({:.1} MB received)", received / 1e6)
             }
         } else {
             String::new()
         };
-        self.set_live(
-            "updateStatus",
-            &format!("{heading}\n{message}{transfer}\n{reason}"),
-        );
+        let reason = if reason.is_empty() {
+            String::new()
+        } else {
+            format!("\n\n{reason}")
+        };
+        self.set_live("updateStatus", &format!("{message}{transfer}{reason}"));
         let busy = ["checking", "downloading", "installing"].contains(&state);
         if let Some(progress) = self.live.get("updateProgress") {
             progress_value(progress, update, busy);
@@ -3593,4 +3695,17 @@ mod tests {
         assert_eq!(saved_instructions(&c, "rule:app:editor"), "editor");
         assert_eq!(saved_instructions(&c, "rule:domain:example.com"), "");
     }
+}
+
+/// 1234567 -> "1,234,567"
+fn grouped(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
 }

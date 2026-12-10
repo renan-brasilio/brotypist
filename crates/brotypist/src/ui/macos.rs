@@ -1712,10 +1712,10 @@ impl Shell {
         self.welcome.verification_operation = verification;
         self.status["model_verification_pending"] = json!(verification.is_some());
         if self.settings.visible() && self.settings.pane() == "statistics" {
-            self.status["session_diagnostics"] = json!(session_diagnostics(
+            self.status["session_summary"] = session_summary(
                 &self.controller.borrow().diagnostics(),
-                &self.status["inference"]
-            ));
+                &self.status["inference"],
+            );
         }
         self.status["permissions"] = permission_status();
         self.status["inline_prediction_enabled"] =
@@ -2567,90 +2567,49 @@ impl Shell {
         Ok(())
     }
 }
-fn session_diagnostics(
+/// Plain-language session measurements for Settings → Statistics. The full
+/// typed snapshot stays available through Export Diagnostics.
+fn session_summary(
     snapshot: &crate::diagnostics::DiagnosticSnapshot,
     inference: &Value,
-) -> String {
-    use crate::diagnostics::{Outcome, WorkKind};
-    let mut kinds = [0usize; 5];
-    let mut suppressed = [0usize; 5];
-    for trace in &snapshot.traces {
-        kinds[match trace.kind {
-            WorkKind::Generated => 0,
-            WorkKind::RetainedGhost => 1,
-            WorkKind::Regenerated => 2,
-            WorkKind::Alternative => 3,
-            WorkKind::Preparation => continue,
-            WorkKind::LocalTool => 4,
-        }] += 1;
-        let reason = match trace.outcome {
-            Some(Outcome::AuthorityDenied) => Some(0),
-            Some(Outcome::PrivacyDenied) => Some(1),
-            Some(Outcome::Ineligible) => Some(2),
-            Some(Outcome::StaleView) => Some(3),
-            Some(Outcome::ProviderFailed) => Some(4),
-            _ => None,
+) -> Value {
+    use crate::diagnostics::Outcome;
+    let latest = snapshot.traces.last().map(|trace| {
+        let outcome = match trace.outcome {
+            Some(Outcome::Accepted) => "Accepted",
+            Some(Outcome::Dismissed) => "Dismissed",
+            Some(Outcome::NoOffer) => "Nothing to suggest",
+            Some(Outcome::Cancelled) => "Cancelled",
+            Some(Outcome::Superseded) => "Replaced by newer typing",
+            Some(Outcome::Released | Outcome::Stopped) => "Stopped",
+            Some(Outcome::AuthorityDenied | Outcome::PrivacyDenied | Outcome::Ineligible) => {
+                "Skipped for this field"
+            }
+            Some(Outcome::StaleView) => "Text changed first",
+            Some(Outcome::ProviderFailed) => "Model error",
+            Some(Outcome::Unknown) | None => {
+                if trace.first_draw_us.is_some() {
+                    "Shown"
+                } else {
+                    "In progress"
+                }
+            }
         };
-        if let Some(reason) = reason {
-            suppressed[reason] += 1;
-        }
-    }
-    let count = |key: &str| {
-        inference[key]
-            .as_u64()
-            .map(|n| n.to_string())
-            .unwrap_or_else(|| "unavailable".into())
-    };
-    let work = |kind: &str, key: &str| {
-        inference[kind][key]
-            .as_u64()
-            .map(|n| n.to_string())
-            .unwrap_or_else(|| "unavailable".into())
-    };
-    let decoded = inference["work"]["prompt"]["completed_tokens"]
-        .as_u64()
-        .map(|n| n.to_string())
-        .unwrap_or_else(|| "unavailable".into());
-    let stage = |value: Option<u64>| {
-        value
-            .map(|us| format!("{:.2} ms", us as f64 / 1000.))
-            .unwrap_or_else(|| "unavailable".into())
-    };
-    let latest = snapshot.traces.last().map(|trace| format!(
-        "\nLatest {:?}/{:?}: input wait {}; capture {}; publication {}; actual draw {}; outcome {:?}. Stage offsets from capture start (capture/preparation/ready/proceed/provider publication/native draw): {}",
-        trace.kind, trace.lane, stage(trace.input_wait_us), stage(Some(trace.first_capture_us)),
-        stage(trace.first_publication_us), stage(trace.first_draw_us), trace.outcome,
-        trace.stage_us.iter().map(|time| stage(*time)).collect::<Vec<_>>().join(" / ")
-    )).unwrap_or_else(|| "\nNo guarded request trace yet.".into());
-    format!(
-        "Observed session requests: {} finished · {} measured · {} cancelled · {} unreported · {} no offer. Counts and work may be incomplete when terminal reports are lost.\nReported work: {} reused input tokens · {} prompt tokens decoded · {} sampled tokens. Cancelled work: {} reported input tokens (already included in reported work).\nGuarded writing trace buffer: {} retained · {} evicted · {} lost reports · {} unmatched reports · {} rejected draws.\nRetained writing work: {} generated · {} retained ghost · {} regenerated · {} alternatives · {} local tools. Retained suppression: {} authority · {} privacy · {} ineligible · {} stale · {} provider failure. Retained counts are not session totals.{}\n{}",
-        count("finished_requests"),
-        count("measured_requests"),
-        count("cancelled_requests"),
-        count("unreported_requests"),
-        count("no_offer_requests"),
-        work("work", "reused_tokens"),
-        decoded,
-        work("work", "sampled_tokens"),
-        work("cancelled_work", "input_tokens"),
-        snapshot.traces.len(),
-        snapshot.evicted_traces,
-        snapshot.lost_reports,
-        snapshot.unmatched_reports,
-        snapshot.rejected_draws,
-        kinds[0],
-        kinds[1],
-        kinds[2],
-        kinds[3],
-        kinds[4],
-        suppressed[0],
-        suppressed[1],
-        suppressed[2],
-        suppressed[3],
-        suppressed[4],
-        latest,
-        crate::ui::settings::preparation_diagnostics(snapshot)
-    )
+        // Stage order: capture, preparation, ready, proceed, publication, draw.
+        let ready = trace.stage_us[2].or(trace.stage_us[1]);
+        json!({
+            "outcome": outcome,
+            "ready_ms": ready.map(|us| us as f64 / 1000.),
+        })
+    });
+    json!({
+        "finished": inference["finished_requests"].as_u64(),
+        "cancelled": inference["cancelled_requests"].as_u64(),
+        "no_offer": inference["no_offer_requests"].as_u64(),
+        "sampled_tokens": inference["work"]["sampled_tokens"].as_u64(),
+        "reused_tokens": inference["work"]["reused_tokens"].as_u64(),
+        "latest": latest,
+    })
 }
 
 fn model_ready(config: &Config) -> bool {

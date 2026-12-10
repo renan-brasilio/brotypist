@@ -485,7 +485,12 @@ impl UpdateService {
                         "idle"
                     };
                     s.status["state"] = state.into();
-                    s.status["message"] = "Automatic updates are checked once per day. Use Check for Updates to check now.".into();
+                    s.status["message"] = match state {
+                        "available" => "A newer version is available.",
+                        "current" => "BroTypist is up to date.",
+                        _ => "Already checked today. Use Check for Updates to check again.",
+                    }
+                    .into();
                 }
                 return Ok(());
             }
@@ -1051,7 +1056,7 @@ mod tests {
             service.snapshot()["message"]
                 .as_str()
                 .unwrap()
-                .contains("once per day")
+                .contains("Already checked today")
         );
         service.close().unwrap();
     }
