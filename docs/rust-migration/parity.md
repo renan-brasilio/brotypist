@@ -362,14 +362,17 @@ is inferred. Existing 178/192 model quality, 14 no-offers and all 15 holds remai
     keyboard/mouse input, external-host atomic text replacement, or Wayland
     compositor acceptance.
 - **Fixed 9-language grammar corpus** (`examples/grammar_quality.json`,
-  `examples/benchmark_grammar.rs`): initial Apple Silicon run on
-  `gemma-4-E2B-it-Q4_0.gguf` recorded `36/36` valid JSON responses, `18/20`
-  error cases corrected (`0` false negatives, `2` wrong/over-edits), and
-  `14/16` clean controls abstained (`2` false positives), with timings reported
-  separately (`cold_prepare = 6,383 ms`, `warm_median = 384 ms`, `warm_p95 = 462 ms`).
-  Documented model limitations (UK dialect drift, quote-comma false positive,
-  Chinese classifier noun drift, mixed-language translation) remain open alongside
-  other GGUF presets.
+  `examples/benchmark_grammar.rs`): Apple Silicon evaluation on
+  `gemma-4-E2B-it-Q4_0.gguf` recorded `36/36` valid JSON responses (`0` invalid)
+  and, after prompt refinement for dialect/punctuation/mixed-language
+  preservation, improved from `32/36` (`14/16` clean, `2` false positives, `2`
+  wrong/over-edits) to `34/36`: `18/20` error cases corrected (`1` safe
+  abstention on `pt_br_error_gender`, `1` wrong/over-edit on
+  `zh_error_classifier`) and `16/16` clean controls abstained (`0` false
+  positives), with timings reported separately (`warm_median = 262 ms`,
+  `warm_p95 = 440 ms`). Remaining Gemma 4 E2B limitations (Chinese classifier
+  noun drift, one Portuguese article-gender abstention) and other GGUF presets
+  remain open.
 
 
 | ID | Current source symbols / regression seams | Current disposition, own evidence and remaining gate |
