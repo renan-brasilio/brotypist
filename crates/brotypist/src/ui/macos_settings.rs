@@ -6,7 +6,7 @@ use anyhow::Result;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
 use objc2::{msg_send, sel};
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSPoint, NSRange, NSRect, NSSize, NSString};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -254,11 +254,11 @@ impl Settings {
         add(&navigation, &badge);
         self.sidebar_badge = Some(badge);
         identify(&sidebar, "inklow.sidebar", "Settings categories");
-        let status = self.kit.label("", rect(16., 588., 178., 36.), 11., false);
+        let status = self.kit.label("", rect(16., 574., 178., 50.), 11., false);
         identify(&status, "inklow.sidebar.status", "BroTypist status");
         unsafe {
             let _: () = msg_send![&*status,setAutoresizingMask:8usize];
-            let _: () = msg_send![&*status,setMaximumNumberOfLines:2isize];
+            let _: () = msg_send![&*status,setMaximumNumberOfLines:3isize];
             let _: () = msg_send![&*status,setLineBreakMode:4usize];
             let color: *mut AnyObject =
                 msg_send![AnyClass::get(c"NSColor").unwrap(), secondaryLabelColor];
@@ -683,7 +683,7 @@ impl Settings {
         if let Some(scroll) = &self.sidebar_scroll {
             let clip: *mut AnyObject = unsafe { msg_send![&**scroll, contentView] };
             let previous: NSRect = unsafe { msg_send![clip, bounds] };
-            frame(scroll, &rect(8., 50., 194., (height - 106.).max(1.)));
+            frame(scroll, &rect(8., 50., 194., (height - 120.).max(1.)));
             let viewport: NSRect = unsafe { msg_send![clip, bounds] };
             if previous.size != viewport.size {
                 // Resizing may clip a previously visible selection; ordinary refreshes
@@ -701,7 +701,7 @@ impl Settings {
             }
         }
         if let Some(footer) = &self.sidebar_status {
-            frame(footer, &rect(16., height - 52., 178., 36.));
+            frame(footer, &rect(16., height - 66., 178., 50.));
         }
         frame(
             self.title.as_ref().unwrap(),
@@ -2263,12 +2263,13 @@ impl Settings {
                     &c.model
                 });
             let label = format!(
-                "{}\n{active}",
+                "{}\n{active}\nVersion {}",
                 if status["enabled"].as_bool() == Some(true) {
                     "On"
                 } else {
                     "Paused"
                 },
+                env!("CARGO_PKG_VERSION"),
             );
             let diagnostic = status["message"].as_str().unwrap_or("");
             let help = if diagnostic.is_empty() {
@@ -3109,25 +3110,28 @@ impl Settings {
     }
 }
 fn wordmark(kit: &Kit, width: f64, height: f64, size: f64) -> Obj {
+    // One attributed label, as in the Welcome window: two adjacent NSTextFields
+    // each carry their own cell padding and render as "Bro  Typist".
     let root = kit.view(rect(0., 0., width, height));
-    let bro = kit.label("Bro", rect(0., 0., width, height), size, true);
-    let typist = kit.label("Typist", rect(0., 0., width, height), size, true);
+    let mark = kit.label("BroTypist", rect(0., 0., width, height), size, true);
     unsafe {
-        let _: () = msg_send![&*bro, sizeToFit];
-        let _: () = msg_send![&*typist, sizeToFit];
-        let b: NSRect = msg_send![&*bro, frame];
-        let t: NSRect = msg_send![&*typist, frame];
-        let x = ((width - b.size.width - t.size.width) / 2.).max(0.);
-        frame(&bro, &rect(x, 0., b.size.width, height));
-        frame(&typist, &rect(x + b.size.width, 0., t.size.width, height));
+        let raw: *mut AnyObject =
+            msg_send![AnyClass::get(c"NSMutableAttributedString").unwrap(), alloc];
+        let raw: *mut AnyObject = msg_send![raw, initWithString: &*NSString::from_str("BroTypist")];
+        let lockup = Retained::from_raw(raw).expect("Native About wordmark");
+        let font: *mut AnyObject = msg_send![&*mark, font];
         let color: *mut AnyObject =
             msg_send![AnyClass::get(c"NSColor").unwrap(), secondaryLabelColor];
-        let _: () = msg_send![&*typist,setTextColor:color];
-        let _: () = msg_send![&*bro,setAutoresizingMask:5usize];
-        let _: () = msg_send![&*typist,setAutoresizingMask:5usize];
+        let _: () = msg_send![&*lockup, addAttribute: &*NSString::from_str("NSFont"), value: font, range: NSRange::new(0, 9)];
+        let _: () = msg_send![&*lockup, addAttribute: &*NSString::from_str("NSColor"), value: color, range: NSRange::new(3, 6)];
+        let _: () = msg_send![&*mark, setAttributedStringValue: &*lockup];
+        let _: () = msg_send![&*mark, sizeToFit];
+        let m: NSRect = msg_send![&*mark, frame];
+        let x = ((width - m.size.width) / 2.).max(0.);
+        frame(&mark, &rect(x, 0., m.size.width, height));
+        let _: () = msg_send![&*mark, setAutoresizingMask: 5usize];
     }
-    add(&root, &bro);
-    add(&root, &typist);
+    add(&root, &mark);
     identify(&root, "", "BroTypist");
     root
 }
