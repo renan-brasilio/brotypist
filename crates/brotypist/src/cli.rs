@@ -97,9 +97,45 @@ pub fn entry() -> i32 {
         Ok(code) => code,
         Err(error) => {
             eprintln!("BroTypist: {error}");
+            record_fatal_error(&error);
             1
         }
     }
+}
+
+/// Apps opened from Finder, Dock or login items have no visible stderr, so a fatal
+/// error would otherwise leave no trace. Append it to a small per-user log.
+fn record_fatal_error(error: &anyhow::Error) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::Write as _;
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
+        let dir = std::path::Path::new(&home).join("Library/Logs/BroTypist");
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let path = dir.join("BroTypist.log");
+        // Keep the log bounded: start over once it passes 256 KiB.
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024) {
+            let _ = std::fs::remove_file(&path);
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let _ = writeln!(
+                file,
+                "{} BroTypist {} exited with an error: {error:#}",
+                chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+                env!("CARGO_PKG_VERSION"),
+            );
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = error;
 }
 
 pub fn run(arguments: Vec<String>) -> Result<i32> {
